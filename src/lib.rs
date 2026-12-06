@@ -5,3 +5,4 @@ pub mod error;
 pub mod evento;
 pub mod paquete;
 pub mod acuse;
+pub mod cripto;

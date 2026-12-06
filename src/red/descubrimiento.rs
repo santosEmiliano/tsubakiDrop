@@ -5,16 +5,18 @@
 
 use crate::error::ErrorCanal; // El tipo de error de error.rs
 use serde::{Deserialize, Serialize}; // Para convertir el anuncio a JSON
+use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddr}; // IP y dirección con puerto
 use std::sync::atomic::AtomicBool; // Un booleano que varios hilos pueden leer y cambiar
 use std::sync::mpsc::Sender; // Canal para mandar avisos a otro hilo
 use std::sync::Arc; // Dato compartido entre hilos
 use std::thread::JoinHandle; // El hilo en marcha
-use std::time::Instant; // Instant es un momento, para medir cuánto pasó
+use std::time::{Duration, Instant}; // Instant es un momento, para medir cuánto pasó
 
 pub const APP: &str = "tsubakidrop/1"; // Para ignorar anuncios de otros programas
 const MAX_ANUNCIO: usize = 512; // Bytes máximos de un anuncio
 const MAX_NOMBRE: usize = 32; // Caracteres máximos del nombre
+pub const VIGENCIA: Duration = Duration::from_secs(4); // Sin anunciarse más tiempo que esto, un equipo se da por desaparecido
 
 // Permite clonar, imprimir en consola, comparar con == y != y serializar y deserializar el struct
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,7 +87,15 @@ pub fn escuchar(puerto: u16, avisos: Sender<Vecino>, parar: Arc<AtomicBool>) -> 
 
 // Quita de la lista a quien dejó de anunciarse
 pub fn vigentes(lista: &mut Vec<Vecino>, ahora: Instant) {
-    todo!("issue #11")
+    // retain conserva solo a quien cumple, saturating evita un error si `visto` es posterior a `ahora`
+    lista.retain(|v| ahora.saturating_duration_since(v.visto) <= VIGENCIA);
+    lista.sort_by(|a, b| b.visto.cmp(&a.visto)); // Primero los vistos más recientemente
+
+    let mut ya_vistos = HashSet::new(); // Conjunto de (ip, puerto) que ya aparecieron
+
+    // insert devuelve false si ya estaba, se descartan los repetidos y queda el más reciente
+    lista.retain(|v| ya_vistos.insert((v.ip, v.anuncio.puerto)));
+    lista.sort_by_key(|v| (v.ip, v.anuncio.puerto)); // Orden fijo para que la lista de la pantalla no salte
 }
 
 #[cfg(test)] // Solo se compila al correr los tests
@@ -148,5 +158,59 @@ mod pruebas {
         let mut otro = ejemplo();
         otro.nombre = "  \n ".to_string();
         assert_eq!(decodificar(&codificar(&otro)).unwrap().nombre, "Equipo sin nombre");
+    }
+    // Crea un Vecino de mentira, el último número de la IP, el puerto, el nombre y cuándo se vio
+    fn vecino(ultimo: u8, puerto: u16, nombre: &str, visto: Instant) -> Vecino {
+        let mut anuncio = ejemplo();
+        anuncio.puerto = puerto;
+        anuncio.nombre = nombre.to_string();
+        Vecino { ip: Ipv4Addr::new(192, 168, 1, ultimo), anuncio, visto }
+    }
+
+    #[test]
+    // Se va quien lleva más de 4 s sin anunciarse; el que está justo en 4 s se queda
+    fn quita_los_que_dejaron_de_anunciarse() {
+        let base = Instant::now();
+        let ahora = base + Duration::from_secs(5); // Instant + Duration da un momento futuro
+        let mut lista = vec![
+            vecino(1, 7878, "viejo", base), // Visto hace 5 s
+            vecino(2, 7878, "justo", base + Duration::from_secs(1)), // Hace 4 s
+            vecino(3, 7878, "reciente", base + Duration::from_secs(4)), // Hace 1 s
+        ];
+        vigentes(&mut lista, ahora);
+        let nombres: Vec<&str> = lista.iter().map(|v| v.anuncio.nombre.as_str()).collect(); // Solo los nombres, para comparar fácil
+        assert_eq!(nombres, ["justo", "reciente"]);
+    }
+
+    #[test]
+    // Si el mismo equipo (misma IP y puerto) aparece dos veces, queda el más reciente
+    fn deja_uno_solo_por_equipo() {
+        let base = Instant::now();
+        let mut lista = vec![
+            vecino(1, 7878, "reciente", base + Duration::from_secs(3)),
+            vecino(1, 7878, "anterior", base + Duration::from_secs(1)),
+        ];
+        vigentes(&mut lista, base + Duration::from_secs(4));
+        assert_eq!(lista.len(), 1);
+        assert_eq!(lista[0].anuncio.nombre, "reciente");
+    }
+
+    #[test]
+    // Dos servidores en la misma IP pero con puertos distintos son equipos distintos
+    fn mismo_ip_con_otro_puerto_no_es_repetido() {
+        let base = Instant::now();
+        let mut lista = vec![vecino(1, 7878, "a", base), vecino(1, 9000, "b", base)];
+        vigentes(&mut lista, base);
+        assert_eq!(lista.len(), 2);
+    }
+
+    #[test]
+    // La lista sale siempre en el mismo orden (por IP)
+    fn el_orden_es_estable() {
+        let base = Instant::now();
+        let mut lista = vec![vecino(9, 7878, "z", base), vecino(2, 7878, "a", base + Duration::from_secs(1))];
+        vigentes(&mut lista, base + Duration::from_secs(2));
+        assert_eq!(lista[0].anuncio.nombre, "a");
+        assert_eq!(lista[1].anuncio.nombre, "z");
     }
 }

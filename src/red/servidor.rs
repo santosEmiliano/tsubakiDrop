@@ -8,6 +8,8 @@ use crate::error::ErrorCanal; // El tipo de error de error.rs
 use std::path::Path; // Rutas de archivos
 use std::sync::mpsc::Sender; // Sender: extremo de un canal para mandar avisos a otro hilo
 use std::sync::Arc; // Arc: un dato compartido entre hilos
+// Tipos del crate tiny_http, incluyen el encabezado HTTP, método (GET, POST...) y respuesta
+use tiny_http::{Header, Method, Response};
 use std::thread::{self, JoinHandle}; // thread: sirve para crear hilos. JoinHandle para esperar a que uno termine
 use std::time::Duration; // Duration: un lapso de tiempo
 
@@ -78,15 +80,47 @@ impl Servidor { // Métodos del servidor
     }
 }
 
-// Atiende una petición. Por ahora responde 404 a todo, pero las rutas se agregarán en los siguientes commits
+// Atiende una petición: mira el método y la ruta y la manda a la función que le toca
 fn atender(
     peticion: tiny_http::Request,
     manejador: Arc<dyn Manejador>,
     avisos: Sender<AvisoServidor>,
     espera: Duration,
 ) {
+    let metodo = peticion.method().clone();
+    // split('?').next() se queda con lo que va antes del "?", así se ignoran parámetros como "?x=1"
+    let ruta = peticion.url().split('?').next().unwrap_or("").to_string();
+
+    // match compara varias cosas a la vez, como un switch pero con patrones. _ es "cualquier otra"
+    // Aquí se ponen las llamadas a las funciones de cada endpoint.
+    match (metodo, ruta.as_str()) {
+        (Method::Get, "/llave-publica") => llave_publica(peticion, manejador.as_ref()),
+        _ => responder_vacio(peticion, 404), // Ruta o método desconocido
+    }
+}
+
+// GET /llave-publica: entrega la llave pública del receptor y su huella
+// &dyn Manejador: se presta el manejador sin quedárselo, y dyn es "cualquiera que cumpla el trait"
+fn llave_publica(peticion: tiny_http::Request, manejador: &dyn Manejador) {
+    let (pem, huella) = manejador.llave_publica(); // Una tupla que separa en dos variables el manejador
+    // json! arma un JSON con la forma que pide docs/contratos.md
+    responder_json(peticion, 200, serde_json::json!({ "pem": pem, "huella": huella }));
+}
+
+// Responde con un código y sin cuerpo
+fn responder_vacio(peticion: tiny_http::Request, codigo: u16) {
     // let _ = ignora si no se pudo responder (por ejemplo, que el cliente ya se fue)
-    let _ = peticion.respond(tiny_http::Response::empty(404));
+    let _ = peticion.respond(Response::empty(codigo));
+}
+
+// Responde con un código y un JSON en el cuerpo
+fn responder_json(peticion: tiny_http::Request, codigo: u16, valor: serde_json::Value) {
+    let mut respuesta = Response::from_string(valor.to_string()).with_status_code(codigo);
+    // El encabezado Content-Type avisa que el cuerpo es JSON. if let: solo si se pudo crear
+    if let Ok(cabecera) = Header::from_bytes("Content-Type", "application/json") {
+        respuesta.add_header(cabecera);
+    }
+    let _ = peticion.respond(respuesta);
 }
 
 #[cfg(test)]
@@ -136,5 +170,26 @@ mod pruebas { // Solo se compila al correr los tests
         let (servidor, base, _rx) = encender();
         servidor.detener();
         assert!(ureq::get(&format!("{base}/nada")).call().is_err());
+    }
+
+    #[test]
+    // GET /llave-publica devuelve el pem y la huella que da el manejador
+    fn la_llave_publica_se_entrega() {
+        let (servidor, base, _rx) = encender();
+        let respuesta = ureq::get(&format!("{base}/llave-publica")).call().unwrap();
+        assert_eq!(respuesta.status(), 200);
+        let json: serde_json::Value = serde_json::from_str(&respuesta.into_string().unwrap()).unwrap();
+        assert_eq!(json["pem"], "PEM-DE-PRUEBA");
+        assert_eq!(json["huella"], "HUELLA-DE-PRUEBA");
+        servidor.detener();
+    }
+
+    #[test]
+    // La ruta existe solo para GET: con POST debe dar 404
+    fn la_llave_publica_no_acepta_post() {
+        let (servidor, base, _rx) = encender();
+        let respuesta = ureq::post(&format!("{base}/llave-publica")).send_string("");
+        assert!(matches!(respuesta, Err(ureq::Error::Status(404, _))));
+        servidor.detener();
     }
 }

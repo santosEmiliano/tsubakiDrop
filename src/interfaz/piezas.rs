@@ -60,3 +60,21 @@ pub fn boton_contorno(ui: &mut egui::Ui, texto: &str) -> egui::Response {
     )
     .on_hover_cursor(egui::CursorIcon::PointingHand) // Manita al pasar el mouse
 }
+
+/// Iconito de camelia: cinco pétalos rojos alrededor de un centro dorado.
+/// `radio` es el tamaño total de la flor, en puntos.
+pub fn flor(ui: &mut egui::Ui, radio: f32) {
+    // Reservamos un cuadrito del tamaño de la flor; `Sense::hover()` = no se le da clic
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(radio * 2.0, radio * 2.0), egui::Sense::hover());
+    let centro = rect.center();
+    let pintor = ui.painter();
+    // `0..5` = 0, 1, 2, 3, 4: un pétalo por vuelta
+    for i in 0..5 {
+        // Ángulo de cada pétalo: una vuelta completa (TAU = 2π) entre 5, empezando arriba
+        let angulo = i as f32 * std::f32::consts::TAU / 5.0 - std::f32::consts::FRAC_PI_2;
+        // Posición del pétalo: a media distancia del centro, en esa dirección
+        let p = centro + egui::vec2(angulo.cos(), angulo.sin()) * radio * 0.5;
+        pintor.circle_filled(p, radio * 0.5, tema::ROJO);
+    }
+    pintor.circle_filled(centro, radio * 0.22, tema::DORADO_CLARO); // El centro
+}

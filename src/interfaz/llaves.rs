@@ -10,6 +10,8 @@ use tsubakidrop::cripto::rsa_llaves;
 #[derive(Default)]
 pub struct PantallaLlaves {
     copiada_en: Option<f64>, // Segundo en que se dio clic en "Copiar huella", si se dio
+    // Equipos aprobados. Por ahora siempre vacía: se llenará cuando exista el emparejamiento
+    confianza: Vec<EquipoConfianza>,
 }
 
 /// Dibuja la pantalla según en qué va la carga de las llaves.
@@ -33,6 +35,56 @@ pub fn mostrar(ui: &mut egui::Ui, estado: &EstadoIdentidad, pantalla: &mut Panta
                 RichText::new("Revisa la carpeta «llaves». Si la llave privada está dañada no se reemplaza sola.")
                     .color(tema::TEXTO_SUAVE),
             );
+        }
+    });
+    ui.add_space(14.0);
+    tarjeta_confianza(ui, &mut pantalla.confianza);
+}
+
+/// Segunda tarjeta: los equipos en los que se confía, cada uno con su botón Quitar.
+fn tarjeta_confianza(ui: &mut egui::Ui, lista: &mut Vec<EquipoConfianza>) {
+    piezas::tarjeta(ui, |ui| {
+        ui.label(tema::titulo("Equipos de confianza", 22.0));
+        ui.separator(); // Línea delgada debajo del título
+
+        // Lista vacía: en vez de dejar el hueco, se explica cómo se llena
+        if lista.is_empty() {
+            ui.label(
+                RichText::new("Todavía no apruebas ningún equipo. Aparecerán aquí cuando emparejes uno desde Enviar.")
+                    .color(tema::TEXTO_SUAVE),
+            );
+            return; // Ya no hay nada más que dibujar
+        }
+
+        // No podemos borrar de la lista mientras la recorremos (Rust no deja modificar
+        // algo que se está prestando para leer). Guardamos cuál quitar y lo hacemos al final
+        let mut por_quitar: Option<String> = None;
+        // `.iter().enumerate()` da cada equipo junto con su posición (0, 1, 2...)
+        for (i, equipo) in lista.iter().enumerate() {
+            if i > 0 {
+                ui.separator(); // Línea entre fila y fila, no antes de la primera
+            }
+            ui.horizontal(|ui| {
+                piezas::flor(ui, 14.0); // Iconito de camelia
+                // Nombre arriba y huella abajo, en una columna
+                ui.vertical(|ui| {
+                    ui.label(tema::fuerte(&equipo.nombre, 15.0));
+                    ui.label(tema::mono(&equipo.huella, 12.0).color(tema::TEXTO_SUAVE));
+                });
+                // Botón y fecha pegados a la derecha
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if piezas::boton_contorno(ui, "Quitar").clicked() {
+                        por_quitar = Some(equipo.huella.clone());
+                    }
+                    ui.label(
+                        RichText::new(format!("Aprobado {}", equipo.aprobado)).size(13.0).color(tema::TEXTO_SUAVE),
+                    );
+                });
+            });
+        }
+        // `if let Some(h)` = si hay algo guardado, lo sacamos en `h` y lo quitamos
+        if let Some(h) = por_quitar {
+            quitar(lista, &h);
         }
     });
 }
@@ -107,6 +159,20 @@ pub fn chips() -> [String; 3] {
     ]
 }
 
+/// Un equipo que esta persona aprobó (con su huella) para recibirle envíos.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EquipoConfianza {
+    pub nombre: String,
+    pub huella: String,
+    pub aprobado: String, // Cuándo se aprobó, ya listo para mostrar ("hoy, 18:12")
+}
+
+/// Quita de la lista el equipo con esa huella. Las demás se quedan en su orden.
+pub fn quitar(lista: &mut Vec<EquipoConfianza>, huella: &str) {
+    // `retain` se queda solo con los elementos para los que la función regresa true
+    lista.retain(|e| e.huella != huella);
+}
+
 /// Cuántos segundos dice "Copiada" el botón después del clic.
 pub const SEGUNDOS_COPIADA: f64 = 2.0;
 
@@ -142,6 +208,25 @@ mod pruebas {
         assert_eq!(texto_copiar(Some(100.0), 100.0), "Copiada"); // Justo al dar clic
         assert_eq!(texto_copiar(Some(100.0), 101.9), "Copiada"); // Antes de los 2 s
         assert_eq!(texto_copiar(Some(100.0), 102.0), "Copiar huella"); // Ya pasaron
+    }
+
+    /// Equipo de ejemplo para las pruebas.
+    fn equipo(nombre: &str, huella: &str) -> EquipoConfianza {
+        EquipoConfianza { nombre: nombre.into(), huella: huella.into(), aprobado: "hoy, 18:12".into() }
+    }
+
+    #[test]
+    fn quitar_borra_solo_el_equipo_de_esa_huella() {
+        let mut lista = vec![equipo("MacBook", "AAAA"), equipo("PC", "BBBB"), equipo("Laptop", "CCCC")];
+        quitar(&mut lista, "BBBB");
+        assert_eq!(lista, vec![equipo("MacBook", "AAAA"), equipo("Laptop", "CCCC")]);
+    }
+
+    #[test]
+    fn quitar_una_huella_que_no_esta_no_cambia_nada() {
+        let mut lista = vec![equipo("MacBook", "AAAA")];
+        quitar(&mut lista, "ZZZZ");
+        assert_eq!(lista, vec![equipo("MacBook", "AAAA")]);
     }
 
     #[test]

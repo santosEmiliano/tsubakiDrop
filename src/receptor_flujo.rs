@@ -1,22 +1,17 @@
-// Quitar las siguientes líneas al implementar procesar (commit 4): callan los avisos por parámetros
-// y funciones que todavía no se usan porque procesar sigue en todo!()
-#![allow(unused_variables)]
-#![allow(dead_code)]
-
 //! Validaciones A, B y 9 a 13.
 
 use crate::acuse::Acuse; // La respuesta que se devuelve
 use crate::cripto::rsa_llaves::{self, Identidad}; // Las llaves de este equipo y las funciones de RSA
-use crate::cripto::hashes; // SHA-384, SHA-512, Blake2b y la comparación en tiempo constante
+use crate::cripto::{camellia_gcm, hashes}; // El descifrado por bloques, los hashes y la comparación en tiempo constante
 use crate::error::ErrorCanal; // El tipo de error de la librería
-use crate::evento::{Avance, PASOS_RECEPTOR}; // Avisos para la interfaz y los nombres de los pasos
+use crate::evento::{Avance, Evento, PASOS_RECEPTOR}; // Avisos para la interfaz, líneas de la bitácora y nombres de los pasos
 use crate::paquete::{Encabezado, MAX_CONTENIDO, MAX_ENCABEZADO, TAM_BLOQUE, TAM_ETIQUETA, VERSION}; // Formato del paquete
 use base64::{engine::general_purpose::STANDARD, Engine}; // Base64 estándar, como lo escribe el emisor
 use chrono::{DateTime, Utc}; // Fecha y hora en UTC
 use rsa::{RsaPrivateKey, RsaPublicKey}; // La privada de este equipo y las públicas de los emisores
 use std::collections::{HashMap, HashSet}; // HashMap es un diccionario; HashSet, un conjunto sin repetidos
-use std::fs::File; // Para abrir el paquete guardado en disco
-use std::io::{self, BufReader, Read, Seek, SeekFrom}; // Leer con búfer y saltar a una posición del archivo
+use std::fs::{self, File, OpenOptions}; // Archivos; OpenOptions permite pedir "créalo solo si no existe"
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write}; // Leer y escribir con búfer, saltar a una posición
 use std::path::{Path, PathBuf}; // Rutas de archivos
 use zeroize::Zeroizing; // Envoltorio que llena de ceros lo que guarda cuando deja de usarse
 
@@ -44,7 +39,102 @@ pub struct Resultado {
 /// `ahora` es el momento en que empezó a llegar el paquete. Nunca hace panic.
 // &mut ctx porque anota lo visto. No devuelve Result, un fallo también produce un acuse
 pub fn procesar(cuerpo: &Path, ctx: &mut ContextoReceptor, ahora: DateTime<Utc>, avisar: &mut dyn FnMut(Avance)) -> Resultado {
-    todo!("issues #6 y #7")
+    // El acuse lleva el SHA-512 de todo lo que llegó, aunque venga mal formado.
+    // and_then encadena dos cosas que pueden fallar; unwrap_or_default deja "" si no se pudo leer
+    let sha512_paquete = File::open(cuerpo).ok().and_then(|f| hashes::sha512_hex(BufReader::new(f)).ok()).unwrap_or_default();
+
+    // Aquí se descifra antes de saber si el contenido es bueno. Nombre al azar: nada del emisor entra a esta ruta
+    let temporal = ctx.dir_recibidos.join(format!(".tsubakidrop-{}.parcial", uuid::Uuid::new_v4()));
+
+    let mut eventos = Vec::new(); // Las líneas de la bitácora que van en el acuse
+    let mut id = String::new(); // El id del paquete, vacío si ni el encabezado se pudo leer
+    let mut paso_actual = "Formato"; // Se va actualizando, para saber dónde falló si sale un error inesperado
+
+    // Todo el trabajo está en validar. Aquí solo se limpia y se arma el acuse, pase lo que pase
+    let resultado = validar(cuerpo, ctx, ahora, &temporal, &mut eventos, &mut id, &mut paso_actual, avisar);
+
+    // Limpieza: el cifrado y el descifrado a medias se borran siempre. Si todo salió bien, el cifrado ya
+    // se borró en el paso 12 y el temporal ya se movió a recibidos, así que estos borrados no encuentran nada
+    let _ = fs::remove_file(cuerpo);
+    let _ = fs::remove_file(&temporal);
+
+    match resultado {
+        Ok(ruta) => Resultado {
+            acuse: Acuse { id, sha512_paquete, ok: true, paso_fallido: None, eventos, firma: String::new() }, // La firma llega con #8
+            ruta_guardada: Some(ruta),
+        },
+        Err(e) => {
+            // Una validación ya dice en qué paso falló; cualquier otro error se atribuye al paso en curso
+            let (paso, detalle) = match e {
+                ErrorCanal::Validacion { paso, motivo } => (paso, motivo),
+                otro => (paso_actual.to_string(), otro.to_string()),
+            };
+            let evento = Evento::fallo(paso.clone(), detalle);
+            avisar(Avance::Paso(evento.clone())); // La interfaz marca en rojo el paso que falló
+            eventos.push(evento);
+            Resultado {
+                acuse: Acuse { id, sha512_paquete, ok: false, paso_fallido: Some(paso), eventos, firma: String::new() },
+                ruta_guardada: None,
+            }
+        }
+    }
+}
+
+/// Los pasos en orden. Regresa la ruta donde quedó guardado el mensaje.
+// clippy pide no pasar más de 7 parámetros; aquí son 8 porque procesar necesita recuperar id, eventos y paso
+#[allow(clippy::too_many_arguments)]
+fn validar(
+    cuerpo: &Path,
+    ctx: &mut ContextoReceptor,
+    ahora: DateTime<Utc>,
+    temporal: &Path,
+    eventos: &mut Vec<Evento>,
+    id: &mut String,
+    paso: &mut &'static str, // Una referencia modificable a un texto fijo del programa
+    avisar: &mut dyn FnMut(Avance),
+) -> Result<PathBuf, ErrorCanal> {
+    // Anota un paso que salió bien: va al acuse y a la interfaz
+    let mut listo = |paso: &str, detalle: &str, avisar: &mut dyn FnMut(Avance)| {
+        let evento = Evento::ok(paso, detalle);
+        avisar(Avance::Paso(evento.clone()));
+        eventos.push(evento);
+    };
+
+    // Formato
+    *paso = "Formato";
+    let leido = leer_encabezado(cuerpo)?;
+    *id = leido.encabezado.id.clone();
+
+    // A y B (modo defensa) se agregan con el issue #7, justo aquí, antes de los pasos de la rúbrica
+
+    // 9 Blake2
+    *paso = PASOS_RECEPTOR[2];
+    let password = paso_9_blake2(&leido.encabezado)?;
+    listo(paso, "coincide", avisar);
+
+    // 10 Extracción
+    *paso = PASOS_RECEPTOR[3];
+    let llave = paso_10_extraccion(&password, &ctx.identidad.privada)?;
+    listo(paso, "contraseña abierta con la llave privada de este equipo", avisar);
+
+    // 11 SHA-512
+    *paso = PASOS_RECEPTOR[4];
+    let prefijo = paso_11_sha512(cuerpo, &leido, avisar)?;
+    listo(paso, "coincide", avisar);
+
+    // 12 Descifrado: el temporal se crea dentro de la carpeta de recibidos, así moverlo al final no copia nada
+    *paso = PASOS_RECEPTOR[5];
+    fs::create_dir_all(&ctx.dir_recibidos)?;
+    let nombre = paso_12_descifrado(cuerpo, &leido, &llave, &prefijo, temporal, avisar)?;
+    listo(paso, "mensaje descifrado; archivo cifrado eliminado", avisar);
+
+    // 13 SHA-384
+    *paso = PASOS_RECEPTOR[6];
+    paso_13_sha384(temporal, &leido.encabezado, avisar)?;
+    let ruta = guardar(temporal, &nombre, &leido.encabezado, ahora, &ctx.dir_recibidos)?;
+    listo(paso, "Sistema listo", avisar);
+
+    Ok(ruta)
 }
 
 /// Lo que se sacó del paquete al revisar su formato.
@@ -169,27 +259,172 @@ fn paso_11_sha512(cuerpo: &Path, leido: &PaqueteLeido, avisar: &mut dyn FnMut(Av
         .try_into()
         .map_err(|_| falla(paso, "el nonce no mide 7 bytes: la comunicación fue alterada"))?;
 
-    let calculado = hashes::sha512_hex(lector_de_bloques(cuerpo, leido, &prefijo, avisar)?)?;
+    // chain pega dos lectores: primero los 7 bytes del prefijo y luego los bloques
+    let prefijo_y_bloques = io::Cursor::new(prefijo).chain(lector_de_bloques(cuerpo, leido, avisar)?);
+    let calculado = hashes::sha512_hex(prefijo_y_bloques)?;
     if !hashes::coincide(&leido.encabezado.sha512_cifrado, &calculado) {
         return Err(falla(paso, "el SHA-512 del mensaje cifrado no coincide: la comunicación fue alterada"));
     }
     Ok(prefijo)
 }
 
-/// Lector que entrega el prefijo y después los bloques cifrados, leídos del disco por pedazos.
-// impl Read + '_ significa "algo que se puede leer y que vive mientras vivan los préstamos que recibió"
+/// Lector que entrega los bloques cifrados, leídos del disco por pedazos, y avisa el avance.
+// impl Read + 'a significa "algo que se puede leer y que vive mientras viva el préstamo de avisar"
 fn lector_de_bloques<'a>(
     cuerpo: &Path,
     leido: &PaqueteLeido,
-    prefijo: &[u8; 7],
     avisar: &'a mut dyn FnMut(Avance),
 ) -> Result<impl Read + 'a, ErrorCanal> {
     let mut archivo = File::open(cuerpo)?;
     archivo.seek(SeekFrom::Start(leido.inicio_bloques))?; // Salta el largo y el JSON: se para donde empiezan los bloques
     let bloques = BufReader::new(archivo).take(leido.tam_bloques); // take deja leer solo esa cantidad de bytes
-    let con_avance = ConAvance { interno: bloques, hechos: 0, total: leido.tam_bloques, avisado: 0, avisar };
-    // chain pega dos lectores: primero los 7 bytes del prefijo y luego los bloques
-    Ok(io::Cursor::new(*prefijo).chain(con_avance))
+    Ok(ConAvance { interno: bloques, hechos: 0, total: leido.tam_bloques, avisado: 0, avisar })
+}
+
+/// Largo máximo, en bytes, del nombre que viene dentro del mensaje descifrado.
+// Un nombre más largo que esto no es un nombre: es un emisor tramposo intentando llenar la memoria
+const MAX_NOMBRE_BYTES: usize = 4096;
+
+/// Paso 12: descifra los bloques con Camellia-GCM y borra el archivo cifrado.
+// Escribe el contenido en `temporal` y regresa el nombre del archivo que venía adentro
+fn paso_12_descifrado(
+    cuerpo: &Path,
+    leido: &PaqueteLeido,
+    llave: &[u8; 32],
+    prefijo: &[u8; 7],
+    temporal: &Path,
+    avisar: &mut dyn FnMut(Avance),
+) -> Result<String, ErrorCanal> {
+    let paso = PASOS_RECEPTOR[5]; // "12 Descifrado"
+
+    // El texto claro es lp(nombre) seguido del contenido. SeparadorNombre aparta el nombre
+    // y manda solo el contenido al archivo temporal, sin tener que leerlo dos veces
+    let salida = BufWriter::new(File::create(temporal)?);
+    let mut separador = SeparadorNombre { salida, cabecera: Vec::new(), largo_nombre: None, nombre: None };
+    let bloques = lector_de_bloques(cuerpo, leido, avisar)?;
+
+    // Si una etiqueta GCM no cuadra, descifrar se detiene. Lo que alcanzó a escribir queda en el temporal,
+    // pero procesar lo borra al ver el error (es el aviso que dejó Julián en camellia_gcm.rs)
+    camellia_gcm::descifrar(llave, prefijo, &leido.encabezado.aad(), bloques, &mut separador).map_err(|e| match e {
+        ErrorCanal::Io(m) => falla(paso, &format!("no se pudo escribir el mensaje descifrado: {m}")),
+        _ => falla(paso, "un bloque no pasó la verificación de GCM: la comunicación fue alterada"),
+    })?;
+
+    // Si el contenido terminó antes de completar el nombre, el mensaje no tiene la forma que arma el emisor
+    let nombre = separador.nombre.ok_or_else(|| falla(paso, "el mensaje descifrado no trae el nombre completo"))?;
+
+    // Ya descifrado, el archivo cifrado sobra: se borra aquí, como pide el punto 12
+    fs::remove_file(cuerpo).map_err(|e| falla(paso, &format!("no se pudo borrar el archivo cifrado: {e}")))?;
+
+    // from_utf8_lossy cambia los bytes que no son texto válido por �, en vez de fallar
+    Ok(String::from_utf8_lossy(&nombre).into_owned())
+}
+
+/// Escritor que recibe lp(nombre) seguido del contenido, aparta el nombre y pasa el resto a `salida`.
+struct SeparadorNombre<W: Write> {
+    salida: W, // A dónde va el contenido
+    cabecera: Vec<u8>, // Los 4 bytes del largo y el nombre, mientras van llegando
+    largo_nombre: Option<usize>, // None hasta leer los 4 bytes del largo
+    nombre: Option<Vec<u8>>, // None hasta tener el nombre completo
+}
+
+// SeparadorNombre cumple el trait Write: descifrar le va pasando el texto claro por pedazos
+impl<W: Write> Write for SeparadorNombre<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut resto = buf; // Lo que falta por acomodar de este pedazo
+
+        // Mientras el nombre no esté completo, los bytes van a la cabecera
+        while self.nombre.is_none() && !resto.is_empty() {
+            // Cuántos bytes le faltan a la cabecera: 4 del largo, y luego los del nombre
+            let falta = match self.largo_nombre {
+                None => 4 - self.cabecera.len(),
+                Some(n) => 4 + n - self.cabecera.len(),
+            };
+            let toma = falta.min(resto.len()); // No se toma más de lo que hay en este pedazo
+            self.cabecera.extend_from_slice(&resto[..toma]);
+            resto = &resto[toma..];
+
+            // Con los 4 bytes completos ya se sabe cuánto mide el nombre
+            if self.largo_nombre.is_none() && self.cabecera.len() == 4 {
+                let c = &self.cabecera;
+                let n = u32::from_be_bytes([c[0], c[1], c[2], c[3]]) as usize;
+                if n > MAX_NOMBRE_BYTES {
+                    // io::Error porque es lo que devuelve un Write; paso_12 lo convierte en su propio error
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "el nombre del archivo es demasiado largo"));
+                }
+                self.largo_nombre = Some(n);
+            }
+            // Cuando la cabecera mide 4 + n, el nombre está completo (con n = 0 en un mensaje de texto)
+            if let Some(n) = self.largo_nombre {
+                if self.cabecera.len() == 4 + n {
+                    self.nombre = Some(self.cabecera[4..].to_vec());
+                }
+            }
+        }
+
+        // Lo que sobra ya es contenido
+        if !resto.is_empty() {
+            self.salida.write_all(resto)?;
+        }
+        Ok(buf.len()) // Se avisa que se aceptó todo el pedazo
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.salida.flush() // Se asegura de que el contenido llegó al disco
+    }
+}
+
+/// Paso 13: SHA-384 del contenido descifrado contra el que calculó el emisor antes de cifrar.
+fn paso_13_sha384(temporal: &Path, encabezado: &Encabezado, avisar: &mut dyn FnMut(Avance)) -> Result<(), ErrorCanal> {
+    let paso = PASOS_RECEPTOR[6]; // "13 SHA-384"
+    let total = fs::metadata(temporal)?.len();
+    let lector = ConAvance { interno: BufReader::new(File::open(temporal)?), hechos: 0, total, avisado: 0, avisar };
+    let calculado = hashes::sha384_hex(lector)?;
+    if !hashes::coincide(&encabezado.sha384_original, &calculado) {
+        // «Vulneración» es la palabra que pide el issue para este caso
+        return Err(falla(paso, "Vulneración: el SHA-384 del mensaje descifrado no coincide con el del original"));
+    }
+    Ok(())
+}
+
+/// Mueve el contenido ya validado a la carpeta de recibidos, sin sobrescribir nada.
+// Regresa la ruta final
+fn guardar(temporal: &Path, nombre: &str, encabezado: &Encabezado, ahora: DateTime<Utc>, dir: &Path) -> Result<PathBuf, ErrorCanal> {
+    // Un mensaje de texto no trae nombre: se le pone uno con el id y la hora, para que dos no choquen
+    let nombre = if nombre.is_empty() {
+        format!("mensaje-{}-{}.txt", id_corto(&encabezado.id), ahora.format("%Y%m%d-%H%M%S"))
+    } else {
+        nombre_seguro(nombre) // El nombre lo escribió el emisor: se limpia antes de usarlo
+    };
+
+    // Se separa en raíz y extensión para poder insertar " (1)", " (2)"… antes de la extensión
+    let (raiz, extension) = match nombre.rsplit_once('.') {
+        Some((r, e)) if !r.is_empty() => (r.to_string(), format!(".{e}")),
+        _ => (nombre.clone(), String::new()), // Sin extensión
+    };
+
+    for n in 0..10_000 {
+        let candidato = if n == 0 { nombre.clone() } else { format!("{raiz} ({n}){extension}") };
+        let ruta = dir.join(&candidato);
+        // create_new falla si el archivo ya existe. Así se "aparta" el nombre: si dos recepciones
+        // eligen el mismo al mismo tiempo, solo una gana y la otra prueba con el siguiente número
+        match OpenOptions::new().write(true).create_new(true).open(&ruta) {
+            Ok(_) => {
+                fs::rename(temporal, &ruta)?; // Reemplaza el archivo vacío que se acaba de apartar
+                return Ok(ruta);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue, // Ese nombre ya está: el siguiente
+            Err(e) => return Err(e.into()), // into convierte el io::Error en ErrorCanal::Io
+        }
+    }
+    Err(ErrorCanal::Io(format!("ya existen demasiados archivos llamados \"{nombre}\"")))
+}
+
+/// Los primeros 8 caracteres del id del paquete, solo letras y números.
+// El id viene del emisor: aunque se espera un UUID, se filtra antes de meterlo en un nombre de archivo
+fn id_corto(id: &str) -> String {
+    let corto: String = id.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
+    if corto.is_empty() { "sinid".to_string() } else { corto }
 }
 
 /// Envoltorio que cuenta los bytes que pasan por un lector y le avisa a la interfaz.
@@ -638,5 +873,218 @@ mod pruebas { // Solo se compila al correr los tests
         assert!(r.is_ok());
         assert!(avisos.len() >= 3, "avisó {} veces", avisos.len()); // Al menos uno por MiB
         assert_eq!(avisos.last(), Some(&Avance::Bytes { hechos: leido.tam_bloques, total: leido.tam_bloques }));
+    }
+
+    // ---------- Pasos 12 y 13, guardado y procesar completo ----------
+
+    use chrono::TimeZone; // Da with_ymd_and_hms, para armar una fecha fija
+
+    // Una hora fija de recepción, para saber exactamente qué nombre le toca a un mensaje de texto
+    fn ahora_fijo() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 7, 18, 30, 5).unwrap()
+    }
+
+    // Un receptor con las llaves de prueba, el modo defensa apagado y su propia carpeta de recibidos
+    fn contexto() -> ContextoReceptor {
+        let receptor = &llaves().1;
+        ContextoReceptor {
+            // Identidad no se puede copiar con clone, así que se arma una nueva con copias de sus dos llaves
+            identidad: Identidad { privada: receptor.privada.clone(), publica: receptor.publica.clone() },
+            emisores: HashMap::new(),
+            vistos: HashSet::new(),
+            modo_defensa: false,
+            dir_recibidos: std::env::temp_dir().join(format!("tsubakidrop-recibidos-{}", uuid::Uuid::new_v4())),
+        }
+    }
+
+    // Los nombres de lo que quedó en una carpeta, ordenados; vacío si la carpeta no existe
+    fn archivos_en(dir: &Path) -> Vec<String> {
+        let mut nombres: Vec<String> = fs::read_dir(dir)
+            .map(|lista| lista.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+            .unwrap_or_default();
+        nombres.sort();
+        nombres
+    }
+
+    // Procesa un paquete y regresa el resultado junto con todos los avisos que mandó
+    fn procesar_con_avisos(ruta: &Path, ctx: &mut ContextoReceptor) -> (Resultado, Vec<Avance>) {
+        let mut avisos = Vec::new();
+        let resultado = procesar(ruta, ctx, ahora_fijo(), &mut |a| avisos.push(a));
+        (resultado, avisos)
+    }
+
+    #[test]
+    // Un mensaje de texto pasa los cinco pasos y se guarda con el id y la hora en el nombre
+    fn un_mensaje_de_texto_se_guarda_con_id_y_fecha() {
+        let mut ctx = contexto();
+        let ruta = paquete_para_receptor();
+        let id = leer_encabezado(&ruta).unwrap().encabezado.id; // Se lee antes, porque procesar borra el paquete
+
+        let (resultado, avisos) = procesar_con_avisos(&ruta, &mut ctx);
+
+        let esperado = format!("mensaje-{}-20261207-183005.txt", id_corto(&id));
+        assert_eq!(archivos_en(&ctx.dir_recibidos), vec![esperado.clone()]); // Solo él: ni temporales ni sobras
+        let guardado = resultado.ruta_guardada.expect("debió guardarse");
+        assert_eq!(fs::read_to_string(&guardado).unwrap(), "hola desde el emisor");
+        assert!(!ruta.exists(), "el paquete cifrado debió borrarse");
+
+        let acuse = resultado.acuse;
+        assert!(acuse.ok);
+        assert_eq!(acuse.id, id);
+        assert_eq!(acuse.paso_fallido, None);
+        assert_eq!(acuse.sha512_paquete.len(), 128); // SHA-512 en hexadecimal: 64 bytes = 128 caracteres
+        let pasos: Vec<&str> = acuse.eventos.iter().map(|e| e.paso.as_str()).collect();
+        assert_eq!(pasos, PASOS_RECEPTOR[2..].to_vec()); // Del 9 al 13, en orden
+        assert!(acuse.eventos.iter().all(|e| e.ok));
+        assert_eq!(acuse.eventos.last().unwrap().detalle, "Sistema listo");
+
+        // La interfaz recibió los mismos cinco pasos, además de los avisos de bytes
+        let pasos_avisados = avisos.iter().filter(|a| matches!(a, Avance::Paso(_))).count();
+        assert_eq!(pasos_avisados, 5);
+        let _ = fs::remove_dir_all(&ctx.dir_recibidos);
+    }
+
+    #[test]
+    // Un archivo de varios bloques llega idéntico y con su nombre original
+    fn un_archivo_de_varios_bloques_llega_identico() {
+        let mut ctx = contexto();
+        let carpeta = std::env::temp_dir().join(format!("tsubakidrop-origen-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&carpeta).unwrap();
+        let original = carpeta.join("informe final.pdf");
+        // Dos bloques y medio de bytes que no se repiten, para notar si un bloque llega en otro lugar
+        let contenido: Vec<u8> = (0..(5 * TAM_BLOQUE / 2)).map(|i| (i * 31 % 251) as u8).collect();
+        fs::write(&original, &contenido).unwrap();
+
+        let ruta = paquete_real(&Contenido::Archivo(original), &llaves().1.publica);
+        let (resultado, _) = procesar_con_avisos(&ruta, &mut ctx);
+
+        assert!(resultado.acuse.ok, "falló: {:?}", resultado.acuse.paso_fallido);
+        assert_eq!(archivos_en(&ctx.dir_recibidos), vec!["informe final.pdf".to_string()]);
+        assert_eq!(fs::read(resultado.ruta_guardada.unwrap()).unwrap(), contenido);
+        let _ = fs::remove_dir_all(&carpeta);
+        let _ = fs::remove_dir_all(&ctx.dir_recibidos);
+    }
+
+    #[test]
+    // Si ya existe un archivo con ese nombre, el nuevo se guarda como "nombre (1).ext"
+    fn no_sobrescribe_un_archivo_que_ya_existe() {
+        let mut ctx = contexto();
+        let carpeta = std::env::temp_dir().join(format!("tsubakidrop-origen-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&carpeta).unwrap();
+        let original = carpeta.join("notas.txt");
+        fs::write(&original, "primera").unwrap();
+        let (primero, _) = procesar_con_avisos(&paquete_real(&Contenido::Archivo(original.clone()), &llaves().1.publica), &mut ctx);
+        fs::write(&original, "segunda").unwrap();
+        let (segundo, _) = procesar_con_avisos(&paquete_real(&Contenido::Archivo(original), &llaves().1.publica), &mut ctx);
+
+        assert_eq!(archivos_en(&ctx.dir_recibidos), vec!["notas (1).txt".to_string(), "notas.txt".to_string()]);
+        assert_eq!(fs::read_to_string(primero.ruta_guardada.unwrap()).unwrap(), "primera"); // El primero sigue intacto
+        assert_eq!(fs::read_to_string(segundo.ruta_guardada.unwrap()).unwrap(), "segunda");
+        let _ = fs::remove_dir_all(&carpeta);
+        let _ = fs::remove_dir_all(&ctx.dir_recibidos);
+    }
+
+    #[test]
+    // Si se altera el SHA-384, todo pasa hasta el 13, que avisa «Vulneración» y no deja nada guardado
+    fn alterar_el_sha384_es_una_vulneracion() {
+        let mut ctx = contexto();
+        let ruta = paquete_para_receptor();
+        alterar_encabezado(&ruta, |e| e.sha384_original = "0".repeat(96));
+
+        let (resultado, _) = procesar_con_avisos(&ruta, &mut ctx);
+
+        let acuse = resultado.acuse;
+        assert!(!acuse.ok);
+        assert_eq!(acuse.paso_fallido.as_deref(), Some("13 SHA-384"));
+        assert!(acuse.eventos.last().unwrap().detalle.starts_with("Vulneración"));
+        assert_eq!(acuse.eventos.iter().filter(|e| e.ok).count(), 4); // Pasaron del 9 al 12
+        assert!(resultado.ruta_guardada.is_none());
+        assert!(archivos_en(&ctx.dir_recibidos).is_empty(), "no debió quedar nada: {:?}", archivos_en(&ctx.dir_recibidos));
+        assert!(!ruta.exists());
+        let _ = fs::remove_dir_all(&ctx.dir_recibidos);
+    }
+
+    #[test]
+    // Si alguien altera el cifrado y recalcula el SHA-512, pasa el 11 pero GCM lo detecta en el 12.
+    // Así se ve por qué hace falta el modo defensa: con la firma, este cambio se atraparía antes
+    fn alterar_el_cifrado_y_recalcular_el_sha512_falla_en_el_12() {
+        let mut ctx = contexto();
+        let ruta = paquete_para_receptor();
+        alterar_bloque(&ruta, 5);
+        // El atacante recalcula el SHA-512 del prefijo y los bloques ya alterados
+        let leido = leer_encabezado(&ruta).unwrap();
+        let bytes = fs::read(&ruta).unwrap();
+        let mut prefijo_y_bloques = STANDARD.decode(&leido.encabezado.nonce).unwrap();
+        prefijo_y_bloques.extend_from_slice(&bytes[leido.inicio_bloques as usize..]);
+        let nuevo = hashes::sha512_hex(&prefijo_y_bloques[..]).unwrap();
+        alterar_encabezado(&ruta, |e| e.sha512_cifrado = nuevo);
+
+        let (resultado, _) = procesar_con_avisos(&ruta, &mut ctx);
+
+        assert_eq!(resultado.acuse.paso_fallido.as_deref(), Some("12 Descifrado"));
+        assert!(archivos_en(&ctx.dir_recibidos).is_empty(), "no debió quedar nada: {:?}", archivos_en(&ctx.dir_recibidos));
+        assert!(!ruta.exists());
+        let _ = fs::remove_dir_all(&ctx.dir_recibidos);
+    }
+
+    #[test]
+    // Basura en lugar de paquete: acuse de fallo en "Formato", sin id, y el archivo se borra
+    fn la_basura_da_un_acuse_de_formato() {
+        let mut ctx = contexto();
+        let basura: Vec<u8> = (0..5000).map(|_| rand::random::<u8>()).collect();
+        let ruta = temporal(&basura);
+
+        let (resultado, avisos) = procesar_con_avisos(&ruta, &mut ctx);
+
+        let acuse = resultado.acuse;
+        assert!(!acuse.ok);
+        assert_eq!(acuse.paso_fallido.as_deref(), Some("Formato"));
+        assert_eq!(acuse.id, "");
+        assert_eq!(acuse.sha512_paquete, hashes::sha512_hex(&basura[..]).unwrap()); // El hash de lo que llegó, aunque sea basura
+        assert_eq!(avisos.len(), 1); // Solo el aviso del fallo
+        assert!(!ruta.exists());
+    }
+
+    #[test]
+    // El nombre que trae el mensaje se limpia antes de guardar: nunca sale de la carpeta
+    fn guardar_limpia_el_nombre() {
+        let dir = std::env::temp_dir().join(format!("tsubakidrop-recibidos-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let temporal = dir.join(".prueba.parcial");
+        fs::write(&temporal, "contenido").unwrap();
+
+        let ruta = guardar(&temporal, "../../fuera.txt", &encabezado_ejemplo(), ahora_fijo(), &dir).unwrap();
+
+        assert_eq!(ruta, dir.join("fuera.txt"));
+        assert_eq!(archivos_en(&dir), vec!["fuera.txt".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    // El separador aparta el nombre aunque llegue partido en pedazos de un byte
+    fn el_separador_aparta_el_nombre_aunque_llegue_partido() {
+        let mut separador = SeparadorNombre { salida: Vec::new(), cabecera: Vec::new(), largo_nombre: None, nombre: None };
+        let mut claro = crate::codificacion::lp(&[b"foto.png"]);
+        claro.extend_from_slice(b"contenido de la foto");
+        for byte in &claro {
+            separador.write_all(&[*byte]).unwrap(); // Un byte a la vez, el peor caso
+        }
+        assert_eq!(separador.nombre.as_deref(), Some(&b"foto.png"[..]));
+        assert_eq!(separador.salida, b"contenido de la foto");
+    }
+
+    #[test]
+    // Un nombre que dice medir más de 4 KiB se rechaza sin guardarlo en memoria
+    fn el_separador_rechaza_un_nombre_gigante() {
+        let mut separador = SeparadorNombre { salida: Vec::new(), cabecera: Vec::new(), largo_nombre: None, nombre: None };
+        assert!(separador.write_all(&u32::MAX.to_be_bytes()).is_err());
+    }
+
+    #[test]
+    // Los ids raros se filtran antes de entrar a un nombre de archivo
+    fn el_id_corto_solo_trae_letras_y_numeros() {
+        assert_eq!(id_corto("0b6c3f6e-1d2a-4f7e"), "0b6c3f6e");
+        assert_eq!(id_corto("../../x"), "x");
+        assert_eq!(id_corto("---"), "sinid");
     }
 }

@@ -105,7 +105,19 @@ fn validar(
     let leido = leer_encabezado(cuerpo)?;
     *id = leido.encabezado.id.clone();
 
-    // A y B (modo defensa) se agregan con el issue #7, justo aquí, antes de los pasos de la rúbrica
+    // Modo defensa: dos pasos antes de los de la rúbrica. Apagado, se omiten para poder
+    // mostrar en la demo cada validación de la rúbrica por separado
+    if ctx.modo_defensa {
+        // A Anti-repetición
+        *paso = PASOS_RECEPTOR[0];
+        paso_a_anti_repeticion(&leido.encabezado, &ctx.vistos, ahora)?;
+        listo(paso, "id y nonce nuevos; fecha dentro de la ventana de 30 minutos", avisar);
+
+        // B Firma
+        *paso = PASOS_RECEPTOR[1];
+        paso_b_firma(&leido.encabezado, &ctx.emisores)?;
+        listo(paso, &format!("firma válida del emisor {}", leido.encabezado.huella_emisor), avisar);
+    }
 
     // 9 Blake2
     *paso = PASOS_RECEPTOR[2];
@@ -134,7 +146,73 @@ fn validar(
     let ruta = guardar(temporal, &nombre, &leido.encabezado, ahora, &ctx.dir_recibidos)?;
     listo(paso, "Sistema listo", avisar);
 
+    // Solo lo que pasó todas las validaciones se anota como visto. Si se anotara antes, un paquete que
+    // falla en el 13 haría que el reenvío legítimo se rechazara como repetido. Se anota aunque el modo
+    // esté apagado, para que una repetición se detecte si después lo encienden
+    ctx.vistos.insert(clave_id(&leido.encabezado.id));
+    ctx.vistos.insert(clave_nonce(&leido.encabezado.nonce));
+
     Ok(ruta)
+}
+
+/// Paso A: anti-repetición. Rechaza un id o un nonce ya recibidos y una fecha fuera de la ventana.
+fn paso_a_anti_repeticion(encabezado: &Encabezado, vistos: &HashSet<String>, ahora: DateTime<Utc>) -> Result<(), ErrorCanal> {
+    let paso = PASOS_RECEPTOR[0]; // "A Anti-repetición"
+
+    // Un paquete capturado y reenviado trae el mismo id y el mismo nonce que el original
+    if vistos.contains(&clave_id(&encabezado.id)) {
+        return Err(falla(paso, "repetición detectada: ese id ya se había recibido"));
+    }
+    if vistos.contains(&clave_nonce(&encabezado.nonce)) {
+        return Err(falla(paso, "repetición detectada: ese nonce ya se había usado"));
+    }
+
+    // La fecha viene en RFC 3339 ("2026-12-06T18:00:00Z"). with_timezone la pasa a UTC para poder restarla
+    let fecha = DateTime::parse_from_rfc3339(&encabezado.fecha)
+        .map_err(|_| falla(paso, "la fecha del paquete no es válida"))?
+        .with_timezone(&Utc);
+
+    // Restar dos fechas da cuánto tiempo hay entre ellas. abs() quita el signo: sirve igual
+    // para un paquete viejo que para uno con fecha del futuro
+    let diferencia = (ahora - fecha).num_seconds().abs();
+    if diferencia > VENTANA_MINUTOS * 60 {
+        return Err(falla(
+            paso,
+            &format!("la fecha del paquete está a {} minutos; el máximo es {VENTANA_MINUTOS}", diferencia / 60),
+        ));
+    }
+    Ok(())
+}
+
+/// Paso B: la firma del encabezado debe ser de un emisor que este equipo ya aprobó.
+fn paso_b_firma(encabezado: &Encabezado, emisores: &HashMap<String, RsaPublicKey>) -> Result<(), ErrorCanal> {
+    let paso = PASOS_RECEPTOR[1]; // "B Firma"
+
+    // La llave pública sale de la lista de aprobados, nunca del paquete: si el paquete trajera su
+    // propia llave, un atacante mandaría la suya y su firma siempre "cuadraría".
+    // get regresa Option; ok_or_else lo vuelve error si la huella no está en la lista
+    let publica = emisores
+        .get(&encabezado.huella_emisor)
+        .ok_or_else(|| falla(paso, "el emisor no está aprobado en este equipo"))?;
+
+    let firma = STANDARD
+        .decode(&encabezado.firma)
+        .map_err(|_| falla(paso, "la firma no es base64 válido: la comunicación fue alterada"))?;
+
+    // La firma cubre todos los campos del encabezado menos ella misma, y a través de sha512_cifrado
+    // cubre también los bloques. Cambiar cualquier cosa, aunque se recalcule su hash, la invalida
+    rsa_llaves::verificar_pss(publica, &encabezado.bytes_para_firmar(), &firma)
+        .map_err(|_| falla(paso, "la firma no corresponde: el paquete fue alterado o no lo mandó ese emisor"))?;
+    Ok(())
+}
+
+// Ids y nonces van en el mismo conjunto `vistos`. El prefijo evita que un id se confunda con un nonce
+fn clave_id(id: &str) -> String {
+    format!("id:{id}")
+}
+
+fn clave_nonce(nonce: &str) -> String {
+    format!("nonce:{nonce}")
 }
 
 /// Lo que se sacó del paquete al revisar su formato.
@@ -736,9 +814,13 @@ mod pruebas { // Solo se compila al correr los tests
         })
     }
 
-    // Arma un paquete real para la llave pública `para` y regresa su ruta
+    // Arma un paquete real para la llave pública `para`, firmado por el emisor de las pruebas
     fn paquete_real(contenido: &Contenido, para: &RsaPublicKey) -> PathBuf {
-        let (emisor, _, _) = llaves(); // El _ ignora las otras dos llaves
+        paquete_de(&llaves().0, contenido, para)
+    }
+
+    // Arma un paquete real firmado por quien se indique; sirve para armar el de un atacante
+    fn paquete_de(emisor: &Identidad, contenido: &Contenido, para: &RsaPublicKey) -> PathBuf {
         let destino = std::env::temp_dir().join(format!("tsubakidrop-real-{}.paquete", uuid::Uuid::new_v4()));
         armar_paquete(contenido, para, emisor, &destino, &mut |_| {}).expect("el emisor no pudo armar el paquete");
         destino
@@ -1189,6 +1271,248 @@ mod pruebas { // Solo se compila al correr los tests
 
         assert!(primero.acuse.ok && segundo.acuse.ok);
         assert_eq!(archivos_en(&ctx.dir_recibidos).len(), 2); // El segundo quedó como "(1)"
+        let _ = fs::remove_dir_all(&ctx.dir_recibidos);
+    }
+
+    // ---------- Modo defensa: paso A ----------
+
+    // Un receptor con el modo defensa encendido que ya aprobó al emisor de las pruebas
+    fn contexto_defensa() -> ContextoReceptor {
+        let mut ctx = contexto();
+        ctx.modo_defensa = true;
+        let emisor = &llaves().0;
+        // insert agrega al diccionario: huella → llave pública, como quedaría después del registro
+        ctx.emisores.insert(rsa_llaves::huella(&emisor.publica), emisor.publica.clone());
+        ctx
+    }
+
+    // La fecha que trae el encabezado de un paquete, ya como fecha de chrono
+    fn fecha_de(ruta: &Path) -> DateTime<Utc> {
+        let fecha = leer_encabezado(ruta).unwrap().encabezado.fecha;
+        DateTime::parse_from_rfc3339(&fecha).unwrap().with_timezone(&Utc)
+    }
+
+    // Procesa un paquete como si hubiera empezado a llegar `minutos` después de que se armó
+    fn procesar_minutos_despues(ruta: &Path, ctx: &mut ContextoReceptor, minutos: i64) -> Resultado {
+        let ahora = fecha_de(ruta) + chrono::Duration::minutes(minutos);
+        procesar(ruta, ctx, ahora, &mut |_| {})
+    }
+
+    #[test]
+    // Con el modo encendido, un paquete sin alterar pasa A y los demás pasos, y queda anotado como visto
+    fn con_modo_defensa_un_paquete_correcto_pasa_y_se_anota() {
+        let mut ctx = contexto_defensa();
+        let ruta = paquete_para_receptor();
+        let encabezado = leer_encabezado(&ruta).unwrap().encabezado;
+
+        let resultado = procesar_minutos_despues(&ruta, &mut ctx, 1);
+
+        assert!(resultado.acuse.ok, "falló: {:?}", resultado.acuse.paso_fallido);
+        assert_eq!(resultado.acuse.eventos[0].paso, "A Anti-repetición"); // A va antes que el 9
+        assert!(ctx.vistos.contains(&clave_id(&encabezado.id)));
+        assert!(ctx.vistos.contains(&clave_nonce(&encabezado.nonce)));
+        let _ = fs::remove_dir_all(&ctx.dir_recibidos);
+    }
+
+    #[test]
+    // Reenviar el mismo paquete falla en A, y el segundo no se guarda
+    fn reenviar_el_mismo_paquete_falla_en_a() {
+        let mut ctx = contexto_defensa();
+        let ruta = paquete_para_receptor();
+        let copia = ruta.with_extension("copia");
+        fs::copy(&ruta, &copia).unwrap(); // Lo que haría alguien que capturó el paquete en la red
+
+        let primero = procesar_minutos_despues(&ruta, &mut ctx, 1);
+        let segundo = procesar_minutos_despues(&copia, &mut ctx, 2);
+
+        assert!(primero.acuse.ok);
+        assert_eq!(segundo.acuse.paso_fallido.as_deref(), Some("A Anti-repetición"));
+        assert!(segundo.acuse.eventos.last().unwrap().detalle.contains("ese id ya se había recibido"));
+        assert_eq!(archivos_en(&ctx.dir_recibidos).len(), 1); // Solo el primero
+        assert!(!copia.exists(), "el reenvío también se borra");
+        let _ = fs::remove_dir_all(&ctx.dir_recibidos);
+    }
+
+    #[test]
+    // Un nonce que ya se usó también se rechaza, aunque el id sea nuevo
+    fn un_nonce_ya_usado_falla_en_a() {
+        let mut ctx = contexto_defensa();
+        let ruta = paquete_para_receptor();
+        let nonce = leer_encabezado(&ruta).unwrap().encabezado.nonce;
+        ctx.vistos.insert(clave_nonce(&nonce)); // Como si otro paquete ya lo hubiera usado
+
+        let resultado = procesar_minutos_despues(&ruta, &mut ctx, 1);
+
+        assert_eq!(resultado.acuse.paso_fallido.as_deref(), Some("A Anti-repetición"));
+        assert!(resultado.acuse.eventos.last().unwrap().detalle.contains("nonce"));
+        let _ = fs::remove_dir_all(&ctx.dir_recibidos);
+    }
+
+    #[test]
+    // La ventana es de 30 minutos hacia atrás y hacia adelante
+    fn la_fecha_debe_estar_dentro_de_la_ventana() {
+        for (minutos, debe_pasar) in [(29, true), (-29, true), (31, false), (-31, false), (60 * 24, false)] {
+            let mut ctx = contexto_defensa();
+            let ruta = paquete_para_receptor();
+            let resultado = procesar_minutos_despues(&ruta, &mut ctx, minutos);
+            if debe_pasar {
+                assert!(resultado.acuse.ok, "{minutos} min debió pasar: {:?}", resultado.acuse.paso_fallido);
+            } else {
+                assert_eq!(resultado.acuse.paso_fallido.as_deref(), Some("A Anti-repetición"), "{minutos} min");
+            }
+            let _ = fs::remove_dir_all(&ctx.dir_recibidos);
+        }
+    }
+
+    #[test]
+    // Una fecha que no es RFC 3339 falla en A
+    fn una_fecha_invalida_falla_en_a() {
+        let mut ctx = contexto_defensa();
+        let ruta = paquete_para_receptor();
+        alterar_encabezado(&ruta, |e| e.fecha = "ayer en la tarde".into());
+
+        let resultado = procesar(&ruta, &mut ctx, Utc::now(), &mut |_| {});
+
+        assert_eq!(resultado.acuse.paso_fallido.as_deref(), Some("A Anti-repetición"));
+        let _ = fs::remove_dir_all(&ctx.dir_recibidos);
+    }
+
+    #[test]
+    // Un paquete que falla en cualquier paso no se anota como visto
+    fn un_paquete_que_falla_no_se_anota_como_visto() {
+        let mut ctx = contexto_defensa();
+        // Un paquete legítimo pero cerrado para otro equipo: pasa A, y falla en el 10 sin haber sido alterado
+        let ruta = paquete_real(&Contenido::Texto("no es para ti".into()), &llaves().2.publica);
+
+        let resultado = procesar_minutos_despues(&ruta, &mut ctx, 1);
+
+        assert_eq!(resultado.acuse.paso_fallido.as_deref(), Some("10 Extracción"));
+        assert!(ctx.vistos.is_empty(), "no debió anotarse: {:?}", ctx.vistos);
+        let _ = fs::remove_dir_all(&ctx.dir_recibidos);
+    }
+
+    // ---------- Modo defensa: paso B ----------
+
+    #[test]
+    // Con el emisor aprobado y la firma intacta, B pasa justo después de A
+    fn una_firma_valida_pasa_b() {
+        let mut ctx = contexto_defensa();
+        let ruta = paquete_para_receptor();
+
+        let resultado = procesar_minutos_despues(&ruta, &mut ctx, 1);
+
+        assert!(resultado.acuse.ok, "falló: {:?}", resultado.acuse.paso_fallido);
+        let pasos: Vec<&str> = resultado.acuse.eventos.iter().map(|e| e.paso.as_str()).collect();
+        assert_eq!(pasos, PASOS_RECEPTOR.to_vec()); // Los siete, de A al 13, en orden
+        let _ = fs::remove_dir_all(&ctx.dir_recibidos);
+    }
+
+    #[test]
+    // Un emisor que este equipo nunca aprobó falla en B, aunque su paquete esté perfecto
+    fn un_emisor_no_aprobado_falla_en_b() {
+        let mut ctx = contexto_defensa();
+        ctx.emisores.clear(); // clear vacía el diccionario: nadie está aprobado
+        let ruta = paquete_para_receptor();
+
+        let resultado = procesar_minutos_despues(&ruta, &mut ctx, 1);
+
+        assert_eq!(resultado.acuse.paso_fallido.as_deref(), Some("B Firma"));
+        assert!(resultado.acuse.eventos.last().unwrap().detalle.contains("no está aprobado"));
+        assert!(archivos_en(&ctx.dir_recibidos).is_empty());
+        let _ = fs::remove_dir_all(&ctx.dir_recibidos);
+    }
+
+    #[test]
+    // Una firma con un bit cambiado, o que ya no es base64, falla en B
+    fn una_firma_alterada_falla_en_b() {
+        let alteraciones: [fn(&mut Encabezado); 2] = [
+            |e| {
+                let mut firma = STANDARD.decode(&e.firma).unwrap();
+                firma[0] ^= 1;
+                e.firma = STANDARD.encode(firma);
+            },
+            |e| e.firma = "@@ no es base64 @@".into(),
+        ];
+        for alterar in alteraciones {
+            let mut ctx = contexto_defensa();
+            let ruta = paquete_para_receptor();
+            alterar_encabezado(&ruta, alterar);
+            let resultado = procesar_minutos_despues(&ruta, &mut ctx, 1);
+            assert_eq!(resultado.acuse.paso_fallido.as_deref(), Some("B Firma"));
+            let _ = fs::remove_dir_all(&ctx.dir_recibidos);
+        }
+    }
+
+    #[test]
+    // Cambiar cualquier campo firmado lo detecta B, antes de los pasos de la rúbrica.
+    // Sin modo defensa, ese mismo cambio llega hasta el paso que lo revisa (aquí, el 13)
+    fn cambiar_un_campo_firmado_falla_en_b() {
+        let ruta = paquete_para_receptor();
+        alterar_encabezado(&ruta, |e| e.sha384_original = "0".repeat(96));
+        let copia = ruta.with_extension("copia");
+        fs::copy(&ruta, &copia).unwrap();
+
+        let mut con_defensa = contexto_defensa();
+        let resultado = procesar_minutos_despues(&ruta, &mut con_defensa, 1);
+        assert_eq!(resultado.acuse.paso_fallido.as_deref(), Some("B Firma"));
+
+        let mut sin_defensa = contexto();
+        let resultado = procesar_minutos_despues(&copia, &mut sin_defensa, 1);
+        assert_eq!(resultado.acuse.paso_fallido.as_deref(), Some("13 SHA-384"));
+
+        let _ = fs::remove_dir_all(&con_defensa.dir_recibidos);
+        let _ = fs::remove_dir_all(&sin_defensa.dir_recibidos);
+    }
+
+    // ---------- Suplantación: por qué existe el modo defensa ----------
+
+    #[test]
+    // Un atacante arma un paquete COMPLETO con su propio contenido: su propia llave de Camellia,
+    // cerrada con la llave pública del receptor (que es pública), y los tres hashes bien calculados.
+    // Sin modo defensa, el receptor lo acepta como bueno. Con el modo encendido, falla en B
+    fn una_suplantacion_pasa_sin_defensa_y_falla_con_defensa() {
+        let atacante = &llaves().2; // Un equipo que el receptor nunca aprobó
+        let mensaje = Contenido::Texto("deposita a la cuenta 0000 del atacante".into());
+        let ruta = paquete_de(atacante, &mensaje, &llaves().1.publica);
+        let copia = ruta.with_extension("copia");
+        fs::copy(&ruta, &copia).unwrap();
+
+        // Sin modo defensa: pasa del 9 al 13 y el mensaje del atacante queda guardado
+        let mut sin_defensa = contexto();
+        let resultado = procesar_minutos_despues(&ruta, &mut sin_defensa, 1);
+        assert!(resultado.acuse.ok, "sin defensa la suplantación pasa");
+        let guardado = resultado.ruta_guardada.unwrap();
+        assert_eq!(fs::read_to_string(&guardado).unwrap(), "deposita a la cuenta 0000 del atacante");
+
+        // Con modo defensa: falla en B, antes de abrir nada, y no se guarda
+        let mut con_defensa = contexto_defensa();
+        let resultado = procesar_minutos_despues(&copia, &mut con_defensa, 1);
+        assert_eq!(resultado.acuse.paso_fallido.as_deref(), Some("B Firma"));
+        assert!(archivos_en(&con_defensa.dir_recibidos).is_empty());
+
+        let _ = fs::remove_dir_all(&sin_defensa.dir_recibidos);
+        let _ = fs::remove_dir_all(&con_defensa.dir_recibidos);
+    }
+
+    #[test]
+    // El atacante se hace pasar por el emisor real: pone su huella en el encabezado y vuelve a firmar
+    // con su propia llave. B verifica con la llave registrada del emisor real, y no cuadra
+    fn una_suplantacion_con_la_huella_del_emisor_real_falla_en_b() {
+        let atacante = &llaves().2;
+        let huella_real = rsa_llaves::huella(&llaves().0.publica);
+        let ruta = paquete_de(atacante, &Contenido::Texto("soy el emisor, créeme".into()), &llaves().1.publica);
+        alterar_encabezado(&ruta, |e| {
+            e.huella_emisor = huella_real; // Se presenta como el emisor aprobado
+            let firma = rsa_llaves::firmar_pss(&atacante.privada, &e.bytes_para_firmar()).unwrap();
+            e.firma = STANDARD.encode(firma); // Y firma todo de nuevo, con lo único que tiene: su llave
+        });
+
+        let mut ctx = contexto_defensa();
+        let resultado = procesar_minutos_despues(&ruta, &mut ctx, 1);
+
+        assert_eq!(resultado.acuse.paso_fallido.as_deref(), Some("B Firma"));
+        assert!(resultado.acuse.eventos.last().unwrap().detalle.contains("la firma no corresponde"));
+        assert!(archivos_en(&ctx.dir_recibidos).is_empty());
         let _ = fs::remove_dir_all(&ctx.dir_recibidos);
     }
 }

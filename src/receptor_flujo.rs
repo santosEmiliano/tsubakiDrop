@@ -112,6 +112,11 @@ fn validar(
         *paso = PASOS_RECEPTOR[0];
         paso_a_anti_repeticion(&leido.encabezado, &ctx.vistos, ahora)?;
         listo(paso, "id y nonce nuevos; fecha dentro de la ventana de 30 minutos", avisar);
+
+        // B Firma
+        *paso = PASOS_RECEPTOR[1];
+        paso_b_firma(&leido.encabezado, &ctx.emisores)?;
+        listo(paso, &format!("firma válida del emisor {}", leido.encabezado.huella_emisor), avisar);
     }
 
     // 9 Blake2
@@ -176,6 +181,28 @@ fn paso_a_anti_repeticion(encabezado: &Encabezado, vistos: &HashSet<String>, aho
             &format!("la fecha del paquete está a {} minutos; el máximo es {VENTANA_MINUTOS}", diferencia / 60),
         ));
     }
+    Ok(())
+}
+
+/// Paso B: la firma del encabezado debe ser de un emisor que este equipo ya aprobó.
+fn paso_b_firma(encabezado: &Encabezado, emisores: &HashMap<String, RsaPublicKey>) -> Result<(), ErrorCanal> {
+    let paso = PASOS_RECEPTOR[1]; // "B Firma"
+
+    // La llave pública sale de la lista de aprobados, nunca del paquete: si el paquete trajera su
+    // propia llave, un atacante mandaría la suya y su firma siempre "cuadraría".
+    // get regresa Option; ok_or_else lo vuelve error si la huella no está en la lista
+    let publica = emisores
+        .get(&encabezado.huella_emisor)
+        .ok_or_else(|| falla(paso, "el emisor no está aprobado en este equipo"))?;
+
+    let firma = STANDARD
+        .decode(&encabezado.firma)
+        .map_err(|_| falla(paso, "la firma no es base64 válido: la comunicación fue alterada"))?;
+
+    // La firma cubre todos los campos del encabezado menos ella misma, y a través de sha512_cifrado
+    // cubre también los bloques. Cambiar cualquier cosa, aunque se recalcule su hash, la invalida
+    rsa_llaves::verificar_pss(publica, &encabezado.bytes_para_firmar(), &firma)
+        .map_err(|_| falla(paso, "la firma no corresponde: el paquete fue alterado o no lo mandó ese emisor"))?;
     Ok(())
 }
 
@@ -1358,5 +1385,78 @@ mod pruebas { // Solo se compila al correr los tests
         assert_eq!(resultado.acuse.paso_fallido.as_deref(), Some("10 Extracción"));
         assert!(ctx.vistos.is_empty(), "no debió anotarse: {:?}", ctx.vistos);
         let _ = fs::remove_dir_all(&ctx.dir_recibidos);
+    }
+
+    // ---------- Modo defensa: paso B ----------
+
+    #[test]
+    // Con el emisor aprobado y la firma intacta, B pasa justo después de A
+    fn una_firma_valida_pasa_b() {
+        let mut ctx = contexto_defensa();
+        let ruta = paquete_para_receptor();
+
+        let resultado = procesar_minutos_despues(&ruta, &mut ctx, 1);
+
+        assert!(resultado.acuse.ok, "falló: {:?}", resultado.acuse.paso_fallido);
+        let pasos: Vec<&str> = resultado.acuse.eventos.iter().map(|e| e.paso.as_str()).collect();
+        assert_eq!(pasos, PASOS_RECEPTOR.to_vec()); // Los siete, de A al 13, en orden
+        let _ = fs::remove_dir_all(&ctx.dir_recibidos);
+    }
+
+    #[test]
+    // Un emisor que este equipo nunca aprobó falla en B, aunque su paquete esté perfecto
+    fn un_emisor_no_aprobado_falla_en_b() {
+        let mut ctx = contexto_defensa();
+        ctx.emisores.clear(); // clear vacía el diccionario: nadie está aprobado
+        let ruta = paquete_para_receptor();
+
+        let resultado = procesar_minutos_despues(&ruta, &mut ctx, 1);
+
+        assert_eq!(resultado.acuse.paso_fallido.as_deref(), Some("B Firma"));
+        assert!(resultado.acuse.eventos.last().unwrap().detalle.contains("no está aprobado"));
+        assert!(archivos_en(&ctx.dir_recibidos).is_empty());
+        let _ = fs::remove_dir_all(&ctx.dir_recibidos);
+    }
+
+    #[test]
+    // Una firma con un bit cambiado, o que ya no es base64, falla en B
+    fn una_firma_alterada_falla_en_b() {
+        let alteraciones: [fn(&mut Encabezado); 2] = [
+            |e| {
+                let mut firma = STANDARD.decode(&e.firma).unwrap();
+                firma[0] ^= 1;
+                e.firma = STANDARD.encode(firma);
+            },
+            |e| e.firma = "@@ no es base64 @@".into(),
+        ];
+        for alterar in alteraciones {
+            let mut ctx = contexto_defensa();
+            let ruta = paquete_para_receptor();
+            alterar_encabezado(&ruta, alterar);
+            let resultado = procesar_minutos_despues(&ruta, &mut ctx, 1);
+            assert_eq!(resultado.acuse.paso_fallido.as_deref(), Some("B Firma"));
+            let _ = fs::remove_dir_all(&ctx.dir_recibidos);
+        }
+    }
+
+    #[test]
+    // Cambiar cualquier campo firmado lo detecta B, antes de los pasos de la rúbrica.
+    // Sin modo defensa, ese mismo cambio llega hasta el paso que lo revisa (aquí, el 13)
+    fn cambiar_un_campo_firmado_falla_en_b() {
+        let ruta = paquete_para_receptor();
+        alterar_encabezado(&ruta, |e| e.sha384_original = "0".repeat(96));
+        let copia = ruta.with_extension("copia");
+        fs::copy(&ruta, &copia).unwrap();
+
+        let mut con_defensa = contexto_defensa();
+        let resultado = procesar_minutos_despues(&ruta, &mut con_defensa, 1);
+        assert_eq!(resultado.acuse.paso_fallido.as_deref(), Some("B Firma"));
+
+        let mut sin_defensa = contexto();
+        let resultado = procesar_minutos_despues(&copia, &mut sin_defensa, 1);
+        assert_eq!(resultado.acuse.paso_fallido.as_deref(), Some("13 SHA-384"));
+
+        let _ = fs::remove_dir_all(&con_defensa.dir_recibidos);
+        let _ = fs::remove_dir_all(&sin_defensa.dir_recibidos);
     }
 }

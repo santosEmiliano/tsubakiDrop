@@ -48,3 +48,15 @@ pub fn chip(ui: &mut egui::Ui, texto: &str) {
             ui.label(tema::fuerte(texto, 12.0).color(tema::DORADO));
         });
 }
+
+/// Botón secundario: solo contorno rosa y texto rosa, con orillas redondas ("Copiar huella").
+/// Regresa la respuesta de egui para que quien lo use pregunte `.clicked()`.
+pub fn boton_contorno(ui: &mut egui::Ui, texto: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(tema::fuerte(texto, 14.0).color(tema::ROSA))
+            .fill(egui::Color32::TRANSPARENT) // Sin relleno: se ve el fondo de la tarjeta
+            .stroke(Stroke::new(1.2, tema::ROSA))
+            .corner_radius(CornerRadius::same(255)),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand) // Manita al pasar el mouse
+}

@@ -45,6 +45,7 @@ pub struct App {
     seccion: Seccion, // Pestaña abierta
     equipo: String,   // Nombre de esta computadora, para la barra de arriba
     identidad: identidad::CargaIdentidad, // Las llaves RSA de este equipo (se cargan en otro hilo)
+    llaves: llaves::PantallaLlaves, // Lo que recuerda la pantalla Llaves
 }
 
 impl App {
@@ -58,7 +59,12 @@ impl App {
             identidad::DIR_LLAVES.into(), // `.into()` convierte el &str en PathBuf
             move || ctx.request_repaint(),
         );
-        Self { seccion: Seccion::Enviar, equipo: nombre_equipo(), identidad }
+        Self {
+            seccion: Seccion::Enviar,
+            equipo: nombre_equipo(),
+            identidad,
+            llaves: Default::default(), // Valor inicial de PantallaLlaves (nada copiado)
+        }
     }
 
     /// Barra de arriba: nombre de la app, pestañas y el nombre del equipo a la derecha.
@@ -138,7 +144,7 @@ impl eframe::App for App {
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.seccion {
                     Seccion::Enviar => pendiente(ui, Seccion::Enviar, "el encargado de emisor"),
                     Seccion::Recibir => pendiente(ui, Seccion::Recibir, "el encargado de receptor"),
-                    Seccion::Llaves => llaves::mostrar(ui, &self.identidad.estado),
+                    Seccion::Llaves => llaves::mostrar(ui, &self.identidad.estado, &mut self.llaves),
                     Seccion::Bitacora => pendiente(ui, Seccion::Bitacora, "el encargado de receptor"),
                 });
             });

@@ -1011,13 +1011,7 @@ mod pruebas { // Solo se compila al correr los tests
         let mut ctx = contexto();
         let ruta = paquete_para_receptor();
         alterar_bloque(&ruta, 5);
-        // El atacante recalcula el SHA-512 del prefijo y los bloques ya alterados
-        let leido = leer_encabezado(&ruta).unwrap();
-        let bytes = fs::read(&ruta).unwrap();
-        let mut prefijo_y_bloques = STANDARD.decode(&leido.encabezado.nonce).unwrap();
-        prefijo_y_bloques.extend_from_slice(&bytes[leido.inicio_bloques as usize..]);
-        let nuevo = hashes::sha512_hex(&prefijo_y_bloques[..]).unwrap();
-        alterar_encabezado(&ruta, |e| e.sha512_cifrado = nuevo);
+        recalcular_sha512(&ruta); // El atacante tapa su cambio en el SHA-512
 
         let (resultado, _) = procesar_con_avisos(&ruta, &mut ctx);
 
@@ -1086,5 +1080,115 @@ mod pruebas { // Solo se compila al correr los tests
         assert_eq!(id_corto("0b6c3f6e-1d2a-4f7e"), "0b6c3f6e");
         assert_eq!(id_corto("../../x"), "x");
         assert_eq!(id_corto("---"), "sinid");
+    }
+
+    // ---------- Después de cualquier fallo no queda ningún archivo ----------
+
+    // Recalcula el SHA-512 del prefijo y los bloques y lo pone en el encabezado, como haría un atacante
+    // que altera el cifrado y quiere pasar el paso 11
+    fn recalcular_sha512(ruta: &Path) {
+        let leido = leer_encabezado(ruta).unwrap();
+        let bytes = fs::read(ruta).unwrap();
+        let mut prefijo_y_bloques = STANDARD.decode(&leido.encabezado.nonce).unwrap();
+        prefijo_y_bloques.extend_from_slice(&bytes[leido.inicio_bloques as usize..]);
+        let nuevo = hashes::sha512_hex(&prefijo_y_bloques[..]).unwrap();
+        alterar_encabezado(ruta, |e| e.sha512_cifrado = nuevo);
+    }
+
+    // Un archivo de tres bloques y medio, dirigido al receptor de las pruebas
+    fn paquete_de_varios_bloques() -> PathBuf {
+        let carpeta = std::env::temp_dir().join(format!("tsubakidrop-origen-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&carpeta).unwrap();
+        let original = carpeta.join("video.mp4");
+        fs::write(&original, vec![9u8; 7 * TAM_BLOQUE / 2]).unwrap();
+        let ruta = paquete_real(&Contenido::Archivo(original), &llaves().1.publica);
+        let _ = fs::remove_dir_all(&carpeta); // El paquete ya trae el contenido cifrado: el original sobra
+        ruta
+    }
+
+    #[test]
+    // Cada forma de alterar el paquete falla en su paso y no deja nada en el disco:
+    // ni el cifrado, ni un descifrado a medias, ni el archivo en recibidos
+    fn ningun_fallo_deja_archivos() {
+        // Cada caso: qué se alteró, el paquete ya alterado y el paso donde debe fallar
+        let casos: Vec<(&str, PathBuf, &str)> = vec![
+            ("basura en lugar de paquete", temporal(&[7u8; 300]), "Formato"),
+            ("contraseña cifrada alterada", {
+                let r = paquete_para_receptor();
+                alterar_encabezado(&r, |e| {
+                    let mut p = STANDARD.decode(&e.password_cifrado).unwrap();
+                    p[10] ^= 1;
+                    e.password_cifrado = STANDARD.encode(p);
+                });
+                r
+            }, "9 Blake2"),
+            ("paquete para otro equipo", paquete_real(&Contenido::Texto("no es para ti".into()), &llaves().2.publica), "10 Extracción"),
+            ("cifrado alterado", {
+                let r = paquete_para_receptor();
+                alterar_bloque(&r, 0);
+                r
+            }, "11 SHA-512"),
+            // El byte alterado está en el tercer bloque: cuando GCM lo detecta, los dos primeros
+            // ya se escribieron en el temporal. Es el caso que advierte el comentario de camellia_gcm.rs
+            ("tercer bloque alterado con el SHA-512 recalculado", {
+                let r = paquete_de_varios_bloques();
+                alterar_bloque(&r, 2 * (TAM_BLOQUE + TAM_ETIQUETA) as u64 + 100);
+                recalcular_sha512(&r);
+                r
+            }, "12 Descifrado"),
+            ("SHA-384 alterado", {
+                let r = paquete_para_receptor();
+                alterar_encabezado(&r, |e| e.sha384_original = "f".repeat(96));
+                r
+            }, "13 SHA-384"),
+        ];
+
+        for (caso, ruta, paso_esperado) in casos {
+            let mut ctx = contexto();
+            // Un archivo que ya estaba en recibidos antes del envío: un fallo no debe tocarlo
+            fs::create_dir_all(&ctx.dir_recibidos).unwrap();
+            fs::write(ctx.dir_recibidos.join("de antes.txt"), "no me borres").unwrap();
+
+            let (resultado, avisos) = procesar_con_avisos(&ruta, &mut ctx);
+            let acuse = &resultado.acuse;
+
+            assert!(!acuse.ok, "{caso}: debió fallar");
+            assert_eq!(acuse.paso_fallido.as_deref(), Some(paso_esperado), "{caso}");
+            assert!(resultado.ruta_guardada.is_none(), "{caso}: no debió guardarse");
+            assert!(!ruta.exists(), "{caso}: el paquete cifrado debió borrarse");
+            assert_eq!(archivos_en(&ctx.dir_recibidos), vec!["de antes.txt".to_string()], "{caso}: quedaron sobras");
+            assert_eq!(fs::read_to_string(ctx.dir_recibidos.join("de antes.txt")).unwrap(), "no me borres", "{caso}");
+
+            // En el acuse, todos los eventos pasaron menos el último, que es el del paso que falló
+            let (ultimo, anteriores) = acuse.eventos.split_last().expect("debió haber al menos un evento");
+            assert!(anteriores.iter().all(|e| e.ok), "{caso}: un paso anterior falló");
+            assert!(!ultimo.ok && ultimo.paso == paso_esperado, "{caso}: el último evento no es el fallo");
+
+            // Y la interfaz recibió ese mismo fallo como último paso
+            let ultimo_aviso = avisos.iter().rev().find_map(|a| match a {
+                Avance::Paso(e) => Some(e), // find_map se queda con el primero que dé Some, desde el final
+                _ => None,
+            });
+            assert_eq!(ultimo_aviso, Some(ultimo), "{caso}");
+
+            let _ = fs::remove_dir_all(&ctx.dir_recibidos);
+        }
+    }
+
+    #[test]
+    // Con el modo defensa apagado, un paquete reenviado pasa otra vez: los pasos 9 a 13 no detectan repeticiones.
+    // Esta prueba deja claro qué cubre el #6; el #7 agrega la contraparte con el modo encendido
+    fn sin_modo_defensa_una_repeticion_no_se_detecta() {
+        let mut ctx = contexto();
+        let ruta = paquete_para_receptor();
+        let copia = ruta.with_extension("copia");
+        fs::copy(&ruta, &copia).unwrap(); // Lo que haría alguien que capturó el paquete y lo reenvía
+
+        let (primero, _) = procesar_con_avisos(&ruta, &mut ctx);
+        let (segundo, _) = procesar_con_avisos(&copia, &mut ctx);
+
+        assert!(primero.acuse.ok && segundo.acuse.ok);
+        assert_eq!(archivos_en(&ctx.dir_recibidos).len(), 2); // El segundo quedó como "(1)"
+        let _ = fs::remove_dir_all(&ctx.dir_recibidos);
     }
 }

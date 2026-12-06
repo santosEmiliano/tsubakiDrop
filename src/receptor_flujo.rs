@@ -1,19 +1,24 @@
-// Quitar la siguiente línea al implementar el módulo, deshabilita los avisos por parámetros sin usar.
+// Quitar las siguientes líneas al implementar procesar (commit 4): callan los avisos por parámetros
+// y funciones que todavía no se usan porque procesar sigue en todo!()
 #![allow(unused_variables)]
+#![allow(dead_code)]
 
 //! Validaciones A, B y 9 a 13.
 
 use crate::acuse::Acuse; // La respuesta que se devuelve
-use crate::cripto::rsa_llaves::Identidad; // Las llaves de este equipo
+use crate::cripto::rsa_llaves::{self, Identidad}; // Las llaves de este equipo y las funciones de RSA
+use crate::cripto::hashes; // SHA-384, SHA-512, Blake2b y la comparación en tiempo constante
 use crate::error::ErrorCanal; // El tipo de error de la librería
-use crate::evento::Avance; // Avisos para la interfaz
+use crate::evento::{Avance, PASOS_RECEPTOR}; // Avisos para la interfaz y los nombres de los pasos
 use crate::paquete::{Encabezado, MAX_CONTENIDO, MAX_ENCABEZADO, TAM_BLOQUE, TAM_ETIQUETA, VERSION}; // Formato del paquete
+use base64::{engine::general_purpose::STANDARD, Engine}; // Base64 estándar, como lo escribe el emisor
 use chrono::{DateTime, Utc}; // Fecha y hora en UTC
-use rsa::RsaPublicKey; // Llaves públicas de los emisores
+use rsa::{RsaPrivateKey, RsaPublicKey}; // La privada de este equipo y las públicas de los emisores
 use std::collections::{HashMap, HashSet}; // HashMap es un diccionario; HashSet, un conjunto sin repetidos
 use std::fs::File; // Para abrir el paquete guardado en disco
-use std::io::Read; // Da read_exact, que lee exactamente los bytes pedidos
+use std::io::{self, BufReader, Read, Seek, SeekFrom}; // Leer con búfer y saltar a una posición del archivo
 use std::path::{Path, PathBuf}; // Rutas de archivos
+use zeroize::Zeroizing; // Envoltorio que llena de ceros lo que guarda cuando deja de usarse
 
 /// Diferencia máxima entre la fecha del paquete y el inicio de la recepción.
 // Un paquete con fecha más alejada que esto se rechaza
@@ -45,7 +50,6 @@ pub fn procesar(cuerpo: &Path, ctx: &mut ContextoReceptor, ahora: DateTime<Utc>,
 /// Lo que se sacó del paquete al revisar su formato.
 // Los campos binarios (nonce y password) se decodifican después, en el paso que los usa,
 // para que una alteración se reporte en ese paso y no como un simple error de formato
-#[allow(dead_code)] // procesar todavía no lo usa; se quita en el commit 4, cuando ya lo use
 struct PaqueteLeido {
     encabezado: Encabezado, // Los campos del JSON
     inicio_bloques: u64, // En qué byte del archivo empiezan los bloques cifrados
@@ -55,12 +59,10 @@ struct PaqueteLeido {
 /// El mayor tamaño posible de los bloques cifrados: el contenido más grande permitido,
 /// más la etiqueta de cada bloque y un bloque de sobra para el nombre del archivo.
 // u64 porque 4 GiB no cabe en un u32. "as u64" convierte el número al tipo u64
-#[allow(dead_code)] // Igual que arriba: se quita en el commit 4
 const MAX_BLOQUES: u64 = MAX_CONTENIDO + (MAX_CONTENIDO / TAM_BLOQUE as u64 + 2) * TAM_ETIQUETA as u64 + TAM_BLOQUE as u64;
 
 /// Paso "Formato": lee el encabezado sin confiar en nada de lo que trae.
 // Devuelve Result: Ok con lo leído, o Err(ErrorCanal::Formato) si el paquete viene mal
-#[allow(dead_code)] // procesar todavía no la usa; se quita en el commit 4
 fn leer_encabezado(cuerpo: &Path) -> Result<PaqueteLeido, ErrorCanal> {
     let mut archivo = File::open(cuerpo)?; // El ? regresa el error de archivo si no se pudo abrir
     let tam_total = archivo.metadata()?.len(); // Cuántos bytes mide todo el paquete
@@ -105,9 +107,114 @@ fn leer_encabezado(cuerpo: &Path) -> Result<PaqueteLeido, ErrorCanal> {
 }
 
 // Atajo para crear un error de formato a partir de un texto
-#[allow(dead_code)]
 fn formato(motivo: &str) -> ErrorCanal {
     ErrorCanal::Formato(motivo.to_string())
+}
+
+// Atajo para el error de una validación: en qué paso falló y por qué
+fn falla(paso: &str, motivo: &str) -> ErrorCanal {
+    ErrorCanal::Validacion { paso: paso.to_string(), motivo: motivo.to_string() }
+}
+
+/// Paso 9: comprueba el Blake2 de la contraseña cifrada.
+// Si coincide, regresa los bytes de la contraseña cifrada para que el paso 10 la abra
+fn paso_9_blake2(encabezado: &Encabezado) -> Result<Vec<u8>, ErrorCanal> {
+    let paso = PASOS_RECEPTOR[2]; // "9 Blake2"
+
+    // El emisor la mandó en base64. Si ya ni eso es, alguien la alteró en el camino
+    let password = STANDARD
+        .decode(&encabezado.password_cifrado)
+        .map_err(|_| falla(paso, "la contraseña cifrada no es base64 válido: la comunicación fue alterada"))?;
+
+    // Blake2b de los bytes, igual que lo calculó el emisor, y se compara en tiempo constante
+    let calculado = hashes::blake2b_hex(&password);
+    if !hashes::coincide(&encabezado.blake2_password, &calculado) {
+        return Err(falla(paso, "el Blake2 de la contraseña cifrada no coincide: la comunicación fue alterada"));
+    }
+    Ok(password)
+}
+
+/// Paso 10: abre la contraseña cifrada con la llave privada de este equipo.
+// Regresa la llave de Camellia dentro de Zeroizing: al dejar de usarse, la memoria se llena de ceros
+fn paso_10_extraccion(password: &[u8], privada: &RsaPrivateKey) -> Result<Zeroizing<[u8; 32]>, ErrorCanal> {
+    let paso = PASOS_RECEPTOR[3]; // "10 Extracción"
+
+    // Solo la privada de este equipo abre lo que se cerró con su pública. Si el paquete era para otro
+    // equipo, o la contraseña cambió de una forma que Blake2 no vio, aquí falla
+    let abierta = Zeroizing::new(
+        rsa_llaves::descifrar_oaep(privada, password)
+            .map_err(|_| falla(paso, "no se pudo abrir la contraseña con la llave privada de este equipo"))?,
+    );
+
+    // Camellia-256 usa llaves de exactamente 32 bytes
+    if abierta.len() != 32 {
+        return Err(falla(paso, "la contraseña abierta no mide 32 bytes"));
+    }
+    let mut llave = Zeroizing::new([0u8; 32]); // Se crea ya protegida, en ceros
+    llave.copy_from_slice(&abierta); // y se copia adentro. "abierta" también se borra al terminar la función
+    Ok(llave)
+}
+
+/// Paso 11: SHA-512 del prefijo del nonce seguido de todos los bloques cifrados.
+// Regresa el prefijo de 7 bytes, porque el paso 12 lo necesita para descifrar
+fn paso_11_sha512(cuerpo: &Path, leido: &PaqueteLeido, avisar: &mut dyn FnMut(Avance)) -> Result<[u8; 7], ErrorCanal> {
+    let paso = PASOS_RECEPTOR[4]; // "11 SHA-512"
+
+    // El prefijo es parte de lo que cubre este hash, así que si viene mal, falla este paso
+    let nonce = STANDARD
+        .decode(&leido.encabezado.nonce)
+        .map_err(|_| falla(paso, "el nonce no es base64 válido: la comunicación fue alterada"))?;
+    // try_into convierte la lista a un arreglo de 7 bytes; falla si no mide exactamente 7
+    let prefijo: [u8; 7] = nonce
+        .try_into()
+        .map_err(|_| falla(paso, "el nonce no mide 7 bytes: la comunicación fue alterada"))?;
+
+    let calculado = hashes::sha512_hex(lector_de_bloques(cuerpo, leido, &prefijo, avisar)?)?;
+    if !hashes::coincide(&leido.encabezado.sha512_cifrado, &calculado) {
+        return Err(falla(paso, "el SHA-512 del mensaje cifrado no coincide: la comunicación fue alterada"));
+    }
+    Ok(prefijo)
+}
+
+/// Lector que entrega el prefijo y después los bloques cifrados, leídos del disco por pedazos.
+// impl Read + '_ significa "algo que se puede leer y que vive mientras vivan los préstamos que recibió"
+fn lector_de_bloques<'a>(
+    cuerpo: &Path,
+    leido: &PaqueteLeido,
+    prefijo: &[u8; 7],
+    avisar: &'a mut dyn FnMut(Avance),
+) -> Result<impl Read + 'a, ErrorCanal> {
+    let mut archivo = File::open(cuerpo)?;
+    archivo.seek(SeekFrom::Start(leido.inicio_bloques))?; // Salta el largo y el JSON: se para donde empiezan los bloques
+    let bloques = BufReader::new(archivo).take(leido.tam_bloques); // take deja leer solo esa cantidad de bytes
+    let con_avance = ConAvance { interno: bloques, hechos: 0, total: leido.tam_bloques, avisado: 0, avisar };
+    // chain pega dos lectores: primero los 7 bytes del prefijo y luego los bloques
+    Ok(io::Cursor::new(*prefijo).chain(con_avance))
+}
+
+/// Envoltorio que cuenta los bytes que pasan por un lector y le avisa a la interfaz.
+// <'a, R>: 'a es cuánto vive el préstamo de avisar, R es el tipo del lector de adentro
+struct ConAvance<'a, R> {
+    interno: R, // El lector de verdad
+    hechos: u64, // Bytes leídos hasta ahora
+    total: u64, // Bytes que se esperan en total
+    avisado: u64, // Hasta dónde se avisó la última vez
+    avisar: &'a mut dyn FnMut(Avance), // A quién avisar
+}
+
+// ConAvance cumple el trait Read: cuando le piden bytes, se los pide al interno y cuenta cuántos fueron
+impl<R: Read> Read for ConAvance<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.interno.read(buf)?;
+        self.hechos += n as u64;
+        // Se avisa cada 1 MiB y al final, no en cada lectura chica, para no saturar la interfaz
+        let al_final = n == 0 && self.avisado < self.hechos;
+        if self.hechos - self.avisado >= TAM_BLOQUE as u64 || al_final {
+            self.avisado = self.hechos;
+            (self.avisar)(Avance::Bytes { hechos: self.hechos, total: self.total });
+        }
+        Ok(n)
+    }
 }
 
 /// Largo máximo, en caracteres, del nombre con el que se guarda un archivo recibido.
@@ -375,5 +482,161 @@ mod pruebas { // Solo se compila al correr los tests
             let basura: Vec<u8> = (0..tam).map(|_| rand::random::<u8>()).collect();
             assert!(es_formato(leer(&basura)), "tamaño {tam}");
         }
+    }
+
+    // ---------- Pasos 9 a 11, con paquetes reales del emisor ----------
+
+    use crate::emisor_flujo::{armar_paquete, Contenido}; // El emisor de Julián arma los paquetes de prueba
+    use std::sync::OnceLock; // Valor que se calcula una sola vez y se comparte entre pruebas
+
+    // Llaves del emisor, del receptor y de un tercer equipo. Se generan una sola vez porque tarda
+    fn llaves() -> &'static (Identidad, Identidad, Identidad) {
+        static LLAVES: OnceLock<(Identidad, Identidad, Identidad)> = OnceLock::new();
+        LLAVES.get_or_init(|| {
+            let nueva = || {
+                let dir = std::env::temp_dir().join(format!("tsubakidrop-llaves-{}", uuid::Uuid::new_v4()));
+                Identidad::cargar_o_generar(&dir).expect("no se pudieron generar las llaves de prueba")
+            };
+            (nueva(), nueva(), nueva())
+        })
+    }
+
+    // Arma un paquete real para la llave pública `para` y regresa su ruta
+    fn paquete_real(contenido: &Contenido, para: &RsaPublicKey) -> PathBuf {
+        let (emisor, _, _) = llaves(); // El _ ignora las otras dos llaves
+        let destino = std::env::temp_dir().join(format!("tsubakidrop-real-{}.paquete", uuid::Uuid::new_v4()));
+        armar_paquete(contenido, para, emisor, &destino, &mut |_| {}).expect("el emisor no pudo armar el paquete");
+        destino
+    }
+
+    // Un mensaje de texto dirigido al receptor de las pruebas
+    fn paquete_para_receptor() -> PathBuf {
+        paquete_real(&Contenido::Texto("hola desde el emisor".into()), &llaves().1.publica)
+    }
+
+    // Cambia el encabezado de un paquete ya armado, como lo haría alguien en medio con Burp
+    fn alterar_encabezado(ruta: &Path, cambio: impl FnOnce(&mut Encabezado)) {
+        let bytes = std::fs::read(ruta).unwrap();
+        let largo = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+        let mut encabezado: Encabezado = serde_json::from_slice(&bytes[4..4 + largo]).unwrap();
+        cambio(&mut encabezado); // Aquí se hace la alteración que pidió la prueba
+        let json = serde_json::to_vec(&encabezado).unwrap();
+        let mut nuevo = (json.len() as u32).to_be_bytes().to_vec();
+        nuevo.extend_from_slice(&json);
+        nuevo.extend_from_slice(&bytes[4 + largo..]); // Los bloques se quedan igual
+        std::fs::write(ruta, nuevo).unwrap();
+    }
+
+    // Invierte los bits de un byte de los bloques cifrados
+    fn alterar_bloque(ruta: &Path, posicion: u64) {
+        let leido = leer_encabezado(ruta).unwrap();
+        let mut bytes = std::fs::read(ruta).unwrap();
+        bytes[(leido.inicio_bloques + posicion) as usize] ^= 0xFF; // ^ es XOR: 0xFF invierte los 8 bits
+        std::fs::write(ruta, bytes).unwrap();
+    }
+
+    // Corre los pasos 9, 10 y 11 en orden, como lo hará procesar
+    fn validar_9_a_11(ruta: &Path, privada: &RsaPrivateKey) -> Result<(Zeroizing<[u8; 32]>, [u8; 7]), ErrorCanal> {
+        let leido = leer_encabezado(ruta)?;
+        let password = paso_9_blake2(&leido.encabezado)?;
+        let llave = paso_10_extraccion(&password, privada)?;
+        let prefijo = paso_11_sha512(ruta, &leido, &mut |_| {})?;
+        Ok((llave, prefijo))
+    }
+
+    // Dice en qué paso falló una validación, o None si fue otro tipo de error o no falló
+    fn paso_fallido(r: &Result<(Zeroizing<[u8; 32]>, [u8; 7]), ErrorCanal>) -> Option<String> {
+        match r {
+            Err(ErrorCanal::Validacion { paso, .. }) => Some(paso.clone()), // .. ignora el motivo
+            _ => None,
+        }
+    }
+
+    #[test]
+    // Un paquete sin alterar pasa los tres pasos
+    fn un_paquete_correcto_pasa_9_a_11() {
+        let ruta = paquete_para_receptor();
+        let r = validar_9_a_11(&ruta, &llaves().1.privada);
+        let _ = std::fs::remove_file(&ruta);
+        assert!(r.is_ok(), "debió pasar: {:?}", r.err());
+    }
+
+    #[test]
+    // Si se cambia la contraseña cifrada, Blake2 lo detecta en el paso 9
+    fn alterar_la_contrasena_cifrada_falla_en_el_9() {
+        let ruta = paquete_para_receptor();
+        alterar_encabezado(&ruta, |e| {
+            let mut password = STANDARD.decode(&e.password_cifrado).unwrap();
+            password[0] ^= 1; // Se cambia un solo bit
+            e.password_cifrado = STANDARD.encode(password);
+        });
+        let r = validar_9_a_11(&ruta, &llaves().1.privada);
+        let _ = std::fs::remove_file(&ruta);
+        assert_eq!(paso_fallido(&r).as_deref(), Some("9 Blake2"));
+    }
+
+    #[test]
+    // Una contraseña que ya ni siquiera es base64 también falla en el 9, no como error de formato
+    fn una_contrasena_que_no_es_base64_falla_en_el_9() {
+        let ruta = paquete_para_receptor();
+        alterar_encabezado(&ruta, |e| e.password_cifrado = "@@ no es base64 @@".into());
+        let r = validar_9_a_11(&ruta, &llaves().1.privada);
+        let _ = std::fs::remove_file(&ruta);
+        assert_eq!(paso_fallido(&r).as_deref(), Some("9 Blake2"));
+    }
+
+    #[test]
+    // Un paquete cerrado para otro equipo pasa Blake2, pero no se puede abrir: falla en el 10
+    fn un_paquete_para_otro_equipo_falla_en_el_10() {
+        let ruta = paquete_real(&Contenido::Texto("no es para ti".into()), &llaves().2.publica);
+        let r = validar_9_a_11(&ruta, &llaves().1.privada);
+        let _ = std::fs::remove_file(&ruta);
+        assert_eq!(paso_fallido(&r).as_deref(), Some("10 Extracción"));
+    }
+
+    #[test]
+    // Un byte cambiado en los bloques cifrados lo detecta el SHA-512 del paso 11
+    fn alterar_el_cifrado_falla_en_el_11() {
+        let ruta = paquete_para_receptor();
+        alterar_bloque(&ruta, 3);
+        let r = validar_9_a_11(&ruta, &llaves().1.privada);
+        let _ = std::fs::remove_file(&ruta);
+        assert_eq!(paso_fallido(&r).as_deref(), Some("11 SHA-512"));
+    }
+
+    #[test]
+    // El prefijo del nonce también está cubierto por el SHA-512
+    fn alterar_el_nonce_falla_en_el_11() {
+        let ruta = paquete_para_receptor();
+        alterar_encabezado(&ruta, |e| {
+            let mut nonce = STANDARD.decode(&e.nonce).unwrap();
+            nonce[0] ^= 1;
+            e.nonce = STANDARD.encode(nonce);
+        });
+        let r = validar_9_a_11(&ruta, &llaves().1.privada);
+        let _ = std::fs::remove_file(&ruta);
+        assert_eq!(paso_fallido(&r).as_deref(), Some("11 SHA-512"));
+
+        let ruta = paquete_para_receptor();
+        alterar_encabezado(&ruta, |e| e.nonce = STANDARD.encode([1u8, 2, 3])); // Un nonce de 3 bytes en vez de 7
+        let r = validar_9_a_11(&ruta, &llaves().1.privada);
+        let _ = std::fs::remove_file(&ruta);
+        assert_eq!(paso_fallido(&r).as_deref(), Some("11 SHA-512"));
+    }
+
+    #[test]
+    // Mientras calcula el SHA-512, el paso 11 le avisa a la interfaz cuántos bytes lleva
+    fn el_paso_11_avisa_el_avance() {
+        let archivo = std::env::temp_dir().join(format!("tsubakidrop-grande-{}.bin", uuid::Uuid::new_v4()));
+        std::fs::write(&archivo, vec![42u8; 3 * TAM_BLOQUE + 10]).unwrap(); // Poco más de 3 MiB
+        let ruta = paquete_real(&Contenido::Archivo(archivo.clone()), &llaves().1.publica);
+        let leido = leer_encabezado(&ruta).unwrap();
+        let mut avisos = Vec::new();
+        let r = paso_11_sha512(&ruta, &leido, &mut |a| avisos.push(a)); // La closure guarda cada aviso
+        let _ = std::fs::remove_file(&ruta);
+        let _ = std::fs::remove_file(&archivo);
+        assert!(r.is_ok());
+        assert!(avisos.len() >= 3, "avisó {} veces", avisos.len()); // Al menos uno por MiB
+        assert_eq!(avisos.last(), Some(&Avance::Bytes { hechos: leido.tam_bloques, total: leido.tam_bloques }));
     }
 }

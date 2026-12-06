@@ -1,16 +1,14 @@
-// Quitar la siguiente línea al implementar el módulo deshabilita los avisos por parámetros sin usar.
-#![allow(unused_variables)]
-
 //! Anuncios por UDP broadcast para encontrar receptores.
 
 use crate::error::ErrorCanal; // El tipo de error de error.rs
 use serde::{Deserialize, Serialize}; // Para convertir el anuncio a JSON
 use std::collections::HashSet;
-use std::net::{Ipv4Addr, SocketAddr}; // IP y dirección con puerto
-use std::sync::atomic::AtomicBool; // Un booleano que varios hilos pueden leer y cambiar
+use std::io::ErrorKind; // Para distinguir un tiempo agotado de un error de verdad
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket}; // IP y dirección con puerto
+use std::sync::atomic::{AtomicBool, Ordering}; // Un booleano que varios hilos pueden leer y cambiar
 use std::sync::mpsc::Sender; // Canal para mandar avisos a otro hilo
 use std::sync::Arc; // Dato compartido entre hilos
-use std::thread::JoinHandle; // El hilo en marcha
+use std::thread::{self, JoinHandle}; // El hilo en marcha
 use std::time::{Duration, Instant}; // Instant es un momento, para medir cuánto pasó
 
 pub const APP: &str = "tsubakidrop/1"; // Para ignorar anuncios de otros programas
@@ -77,12 +75,48 @@ fn limpiar_nombre(nombre: &str) -> String {
 
 // Lo usa el receptor: arranca un hilo que se anuncia cada segundo hasta que `parar` sea true
 pub fn anunciar(anuncio: Anuncio, destino: SocketAddr, parar: Arc<AtomicBool>) -> Result<JoinHandle<()>, ErrorCanal> {
-    todo!("issue #11")
+    // Puerto 0 equivale a que el sistema elija uno libre para enviar
+    let socket = UdpSocket::bind("0.0.0.0:0").map_err(|e| ErrorCanal::Red(format!("no se pudo abrir el socket: {e}")))?;
+    
+    // Sin esto el sistema no deja mandar el broadcast
+    socket.set_broadcast(true).map_err(|e| ErrorCanal::Red(format!("no se pudo activar el broadcast: {e}")))?;
+
+    let bytes = codificar(&anuncio); // El anuncio no cambia, así que se codifica una sola vez
+    let manija = thread::spawn(move || { // Hilo nuevo, el move le pasa la propiedad de socket, bytes y parar
+        while !parar.load(Ordering::Relaxed) { // Mientras nadie ponga `parar` en true
+            let _ = socket.send_to(&bytes, destino); // Lo manda, si falla un envío se ignora y se intenta en el siguiente
+            thread::sleep(Duration::from_secs(1)); // Duerme un segundo
+        }
+    });
+    Ok(manija) // La manija sirve para esperar a que el hilo termine
 }
 
 // Lo usa el emisor: arranca un hilo que manda cada Vecino por `avisos`
 pub fn escuchar(puerto: u16, avisos: Sender<Vecino>, parar: Arc<AtomicBool>) -> Result<JoinHandle<()>, ErrorCanal> {
-    todo!("issue #11")
+     // 0.0.0.0 recibe por cualquier tarjeta de red
+    let socket = UdpSocket::bind(("0.0.0.0", puerto)).map_err(|e| ErrorCanal::Red(format!("no se pudo escuchar en el puerto {puerto}: {e}")))?;
+     // Espera como máximo medio segundo, para poder revisar `parar`
+    socket.set_read_timeout(Some(Duration::from_millis(500))).map_err(|e| ErrorCanal::Red(e.to_string()))?;
+
+    let manija = thread::spawn(move || {
+        let mut buffer = [0u8; 1024]; // Espacio donde cae cada mensaje, 1024 bytes es el doble del máximo válido
+        while !parar.load(Ordering::Relaxed) {
+            match socket.recv_from(&mut buffer) { // Espera un mensaje y dice cuántos bytes llegaron y de quién
+                Ok((cuantos, SocketAddr::V4(origen))) => { // Llegó algo desde una dirección IPv4
+                    if let Some(anuncio) = decodificar(&buffer[..cuantos]) { // Solo los primeros `cuantos` bytes, si es válido, entra
+                        let vecino = Vecino { ip: *origen.ip(), anuncio, visto: Instant::now() }; // *origen.ip() saca la IP del préstamo
+                        if avisos.send(vecino).is_err() { // Falla si nadie sigue leyendo el canal
+                            break; // Entonces ya no tiene sentido seguir escuchando
+                        }
+                    }
+                }
+                Ok(_) => {} // Llegó desde una dirección IPv6, así que se ignora
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {} // Pasó el medio segundo sin nada, se vuelve a revisar `parar`
+                Err(_) => thread::sleep(Duration::from_millis(100)), // Otro error, pausa corta para no girar a toda velocidad
+            }
+        }
+    });
+    Ok(manija)
 }
 
 // Quita de la lista a quien dejó de anunciarse
@@ -212,5 +246,60 @@ mod pruebas {
         vigentes(&mut lista, base + Duration::from_secs(2));
         assert_eq!(lista[0].anuncio.nombre, "a");
         assert_eq!(lista[1].anuncio.nombre, "z");
+    }
+    // Pide al sistema un puerto UDP libre y lo suelta, para usarlo en la prueba
+    fn puerto_libre() -> u16 {
+        UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    #[test]
+    // Un anuncio sale de anunciar, llega a escuchar y ambos hilos paran cuando se les pide
+    fn el_anuncio_llega_por_loopback() {
+        let puerto = puerto_libre();
+        let (tx, rx) = std::sync::mpsc::channel(); // tx manda, rx recibe
+        let parar = Arc::new(AtomicBool::new(false));
+        let oyente = escuchar(puerto, tx, parar.clone()).unwrap(); // clone de un Arc: otro dueño del mismo dato
+        let anunciante = anunciar(ejemplo(), SocketAddr::from(([127, 0, 0, 1], puerto)), parar.clone()).unwrap();
+
+        let vecino = rx.recv_timeout(Duration::from_secs(3)).expect("el anuncio no llegó en 3 s");
+        assert_eq!(vecino.ip, Ipv4Addr::LOCALHOST);
+        assert_eq!(vecino.anuncio, ejemplo());
+
+        parar.store(true, Ordering::Relaxed); // Pide a los dos hilos que paren
+        let inicio = Instant::now();
+        oyente.join().unwrap(); // join espera a que el hilo termine
+        anunciante.join().unwrap();
+        assert!(inicio.elapsed() < Duration::from_secs(2), "los hilos tardaron en parar");
+    }
+
+    #[test]
+    // Un mensaje basura no llega a la lista ni detiene al oyente
+    fn ignora_la_basura_y_sigue_funcionando() {
+        let puerto = puerto_libre();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let parar = Arc::new(AtomicBool::new(false));
+        let oyente = escuchar(puerto, tx, parar.clone()).unwrap();
+
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let destino = SocketAddr::from(([127, 0, 0, 1], puerto));
+        socket.send_to(b"esto es basura", destino).unwrap();
+        socket.send_to(&codificar(&ejemplo()), destino).unwrap();
+
+        let vecino = rx.recv_timeout(Duration::from_secs(3)).expect("el anuncio válido no llegó");
+        assert_eq!(vecino.anuncio, ejemplo());
+        assert!(rx.try_recv().is_err()); // De la basura no llegó nada
+
+        parar.store(true, Ordering::Relaxed);
+        oyente.join().unwrap();
+    }
+
+    #[test]
+    // Escuchar en un puerto ocupado da un error normal, no un cierre del programa
+    fn puerto_ocupado_da_error() {
+        let ocupado = UdpSocket::bind("0.0.0.0:0").unwrap();
+        let puerto = ocupado.local_addr().unwrap().port();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let resultado = escuchar(puerto, tx, Arc::new(AtomicBool::new(false)));
+        assert!(matches!(resultado, Err(ErrorCanal::Red(_)))); // matches! comprueba que sea esa variante
     }
 }

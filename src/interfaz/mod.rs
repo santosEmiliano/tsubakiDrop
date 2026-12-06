@@ -5,6 +5,8 @@
 //! librería (`tsubakidrop::...`) desde otro hilo y muestra lo que le avisan.
 //! Así la ventana nunca se congela aunque se esté cifrando un archivo de 2 GB.
 
+pub mod identidad; // Carga de las llaves RSA en otro hilo
+pub mod llaves; // Pantalla Llaves
 pub mod piezas; // Encabezado, tarjetas y rótulos compartidos
 pub mod tema; // Colores y fuentes
 
@@ -42,13 +44,21 @@ impl Seccion {
 pub struct App {
     seccion: Seccion, // Pestaña abierta
     equipo: String,   // Nombre de esta computadora, para la barra de arriba
+    identidad: identidad::CargaIdentidad, // Las llaves RSA de este equipo (se cargan en otro hilo)
 }
 
 impl App {
     /// Crea la ventana. `cc` trae el contexto de egui ya listo para configurarlo.
     pub fn nueva(cc: &eframe::CreationContext<'_>) -> Self {
         tema::aplicar(&cc.egui_ctx); // Fuentes y colores
-        Self { seccion: Seccion::Enviar, equipo: nombre_equipo() }
+        // Copia del contexto para el hilo: al terminar le pide a egui que redibuje,
+        // porque si nadie mueve el mouse egui no vuelve a pintar la ventana por su cuenta
+        let ctx = cc.egui_ctx.clone();
+        let identidad = identidad::CargaIdentidad::iniciar(
+            identidad::DIR_LLAVES.into(), // `.into()` convierte el &str en PathBuf
+            move || ctx.request_repaint(),
+        );
+        Self { seccion: Seccion::Enviar, equipo: nombre_equipo(), identidad }
     }
 
     /// Barra de arriba: nombre de la app, pestañas y el nombre del equipo a la derecha.
@@ -112,6 +122,8 @@ fn pendiente(ui: &mut egui::Ui, seccion: Seccion, quien: &str) {
 // eframe llama `ui` en cada cuadro que dibuja.
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.identidad.revisar(); // ¿Ya terminó de cargar las llaves?
+
         // Panel fijo arriba con la barra. El `_` de `_frame` le dice a Rust que no lo usamos
         egui::Panel::top("barra")
             .show_separator_line(false) // Sin la línea que egui pone debajo del panel
@@ -126,7 +138,7 @@ impl eframe::App for App {
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.seccion {
                     Seccion::Enviar => pendiente(ui, Seccion::Enviar, "el encargado de emisor"),
                     Seccion::Recibir => pendiente(ui, Seccion::Recibir, "el encargado de receptor"),
-                    Seccion::Llaves => pendiente(ui, Seccion::Llaves, "el encargado de emisor"),
+                    Seccion::Llaves => llaves::mostrar(ui, &self.identidad.estado),
                     Seccion::Bitacora => pendiente(ui, Seccion::Bitacora, "el encargado de receptor"),
                 });
             });

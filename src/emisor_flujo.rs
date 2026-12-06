@@ -5,7 +5,7 @@ use crate::cripto::rsa_llaves::{self, Identidad}; // Las llaves de este equipo y
 use crate::cripto::{camellia_gcm, hashes}; // El cifrado por bloques y los hashes
 use crate::error::ErrorCanal; // El tipo de error de error.rs
 use crate::evento::{Avance, Evento, PASOS_EMISOR}; // Avisos para la interfaz y los nombres de los pasos
-use crate::paquete::{Encabezado, MAX_CONTENIDO, MAX_ENCABEZADO, TAM_BLOQUE, VERSION}; // Formato del paquete
+use crate::paquete::{Encabezado, MAX_CONTENIDO, MAX_ENCABEZADO, TAM_BLOQUE, TAM_ETIQUETA, VERSION}; // Formato del paquete
 use base64::{engine::general_purpose::STANDARD, Engine}; // Base64 estándar para los campos binarios del JSON
 use chrono::{SecondsFormat, Utc}; // Fecha y hora en UTC
 use rsa::RsaPublicKey; // Llave pública del receptor
@@ -58,6 +58,8 @@ fn armar(
     // 1.- revisar qué se va a enviar 
     *paso = PASOS_EMISOR[0]; // El * entra a la referencia para cambiar el valor de afuera
     let (nombre, tamano, estado) = capturar(contenido)?; // estado: cómo estaba el archivo, para revisar después que no cambió
+    // Antes de escribir nada se revisa que quepa en el disco, para no fallar a la mitad de un archivo de 2 GB
+    comprobar_espacio(destino, espacio_necesario(tamano, nombre.len() as u64))?;
     let descripcion = if nombre.is_empty() { "mensaje de texto".to_string() } else { format!("archivo \"{nombre}\"") };
     avisar(Avance::Paso(Evento::ok(*paso, format!("{descripcion}, {tamano} bytes"))));
 
@@ -159,6 +161,35 @@ fn capturar(contenido: &Contenido) -> Result<(String, u64, Option<EstadoArchivo>
             Ok((nombre, datos.len(), Some(EstadoArchivo::leer(ruta)?)))
         }
     }
+}
+
+// Cuántos bytes de disco hacen falta para armar el paquete.
+// El temporal con los bloques y el paquete final existen al mismo tiempo, por eso se cuenta el cifrado dos veces
+fn espacio_necesario(tamano: u64, largo_nombre: u64) -> u64 {
+    let claro = 4 + largo_nombre + tamano; // lp(nombre) son 4 bytes de largo más el nombre, y luego el contenido
+    let bloques = claro.div_ceil(TAM_BLOQUE as u64).max(1); // div_ceil divide redondeando hacia arriba; mínimo un bloque
+    let cifrado = claro + bloques * TAM_ETIQUETA as u64; // Cada bloque suma su etiqueta de 16 bytes
+    // saturating_mul y saturating_add no se desbordan: si el número no cabe en u64, se quedan en el máximo
+    cifrado.saturating_mul(2).saturating_add(4 + MAX_ENCABEZADO as u64) // Más el largo del encabezado y el encabezado
+}
+
+// Da error si en el disco del destino no hay al menos `necesario` bytes libres
+fn comprobar_espacio(destino: &Path, necesario: u64) -> Result<(), ErrorCanal> {
+    // parent da la carpeta del destino. Si es una ruta sin carpeta, como "paquete.bin", se usa la carpeta actual "."
+    let carpeta = match destino.parent() {
+        Some(c) if !c.as_os_str().is_empty() => c,
+        _ => Path::new("."),
+    };
+    let libre = fs4::available_space(carpeta)?; // Bytes que este usuario todavía puede usar en ese disco
+    if libre < necesario {
+        // Se muestra en MiB (1 MiB = 1 048 576 bytes) para que se entienda en la interfaz
+        return Err(ErrorCanal::Io(format!(
+            "no hay espacio en el disco: se necesitan {} MiB y hay {} MiB libres",
+            necesario.div_ceil(1 << 20), // 1 << 20 es 2 elevado a la 20, o sea 1 MiB
+            libre / (1 << 20)
+        )));
+    }
+    Ok(())
 }
 
 // Da error si el archivo ya no mide lo mismo o se modificó desde que se capturó
@@ -418,6 +449,25 @@ mod pruebas {
         assert!(comprobar_sin_cambios(&contenido, &estado).is_ok()); // Nadie lo tocó
         std::fs::write(&ruta, b"alguien lo cambio a la mitad del envio").unwrap();
         assert!(comprobar_sin_cambios(&contenido, &estado).is_err()); // Ahora mide distinto
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    // El espacio necesario cuenta el temporal y el paquete final, que existen al mismo tiempo
+    fn calcula_el_espacio_necesario() {
+        // Vacío: lp del nombre (4 bytes) + una etiqueta (16), dos veces, más el largo y el encabezado máximo
+        assert_eq!(espacio_necesario(0, 0), 2 * (4 + 16) + 4 + MAX_ENCABEZADO as u64);
+        // Con el nombre, 1 MiB de contenido ya no cabe en un bloque: son dos etiquetas
+        let claro = TAM_BLOQUE as u64 + 4 + 5;
+        assert_eq!(espacio_necesario(TAM_BLOQUE as u64, 5), 2 * (claro + 2 * 16) + 4 + MAX_ENCABEZADO as u64);
+    }
+
+    #[test]
+    // Si no alcanza el espacio da error; si sobra, pasa
+    fn revisa_el_espacio_libre() {
+        let dir = carpeta_temporal();
+        assert!(comprobar_espacio(&dir.join("paquete.bin"), 1).is_ok()); // 1 byte siempre cabe
+        assert!(comprobar_espacio(&dir.join("paquete.bin"), u64::MAX).is_err()); // Ningún disco tiene tanto
         let _ = std::fs::remove_dir_all(&dir);
     }
 

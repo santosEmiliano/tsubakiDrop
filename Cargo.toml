@@ -25,6 +25,8 @@ chrono = "0.4"
 # Red
 tiny_http = "0.12"
 ureq = "2"
+# Archivos
+fs4 = { version = "1", default-features = false } # Solo para preguntar cuánto espacio libre hay en el disco
 
 [dev-dependencies]
 # Solo para las pruebas: GCM hecho a mano para comparar.

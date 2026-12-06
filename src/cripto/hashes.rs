@@ -7,13 +7,13 @@ use subtle::ConstantTimeEq; // Para comparar sin que el tiempo delate en qué po
 
 const TAM_PEDAZO: usize = 64 * 1024; // 64 KiB: lo que se lee de una vez. Así un archivo de 2 GB nunca está completo en memoria
 
-// Función genérica que hace el trabajo para cualquier hash. <H: Digest> significa "H es cualquier tipo que cumpla Digest",
-// así SHA-384 y SHA-512 usan el mismo código y solo cambia el H. Sin pub porque solo se usa en este archivo
+// Función genérica que hace el trabajo para cualquier hash.
+// así SHA-384 y SHA-512 usan el mismo código y solo cambia el H.
 fn hash_por_pedazos<H: Digest>(mut datos: impl Read) -> io::Result<String> {
     let mut hasher = H::new(); // Hash vacío, listo para ir recibiendo datos
-    let mut pedazo = vec![0u8; TAM_PEDAZO]; // Espacio donde cae cada pedazo leído, lleno de ceros al inicio
+    let mut pedazo = vec![0u8; TAM_PEDAZO]; // Espacio donde cae cada pedazo leído del hash, al inicio está con ceros
 
-    loop { // Ciclo infinito: se sale con break cuando ya no hay nada que leer
+    loop {
         // read llena `pedazo` con lo que pueda y dice cuántos bytes leyó
         let leidos = match datos.read(&mut pedazo) {
             Ok(0) => break, // 0 bytes significa que se acabaron los datos
@@ -21,7 +21,7 @@ fn hash_por_pedazos<H: Digest>(mut datos: impl Read) -> io::Result<String> {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue, // El sistema interrumpió la lectura, se intenta de nuevo
             Err(e) => return Err(e), // Un error de verdad (disco, red): se devuelve a quien llamó
         };
-        hasher.update(&pedazo[..leidos]); // Solo los primeros `leidos` bytes, el resto del pedazo es basura de la vuelta anterior
+        hasher.update(&pedazo[..leidos]);
     }
 
     // finalize entrega los bytes del hash y hex::encode los convierte a texto hexadecimal en minúsculas
@@ -46,8 +46,7 @@ pub fn blake2b_hex(datos: &[u8]) -> String {
 /// Compara en tiempo constante.
 // true si los dos hashes son iguales, tardando lo mismo aunque difieran
 pub fn coincide(esperado: &str, calculado: &str) -> bool {
-    // Un == normal se detiene en el primer carácter distinto, y midiendo cuánto tarda un atacante podría adivinar
-    // el hash carácter por carácter. ct_eq siempre revisa todos los bytes. Devuelve un Choice y .into() lo vuelve bool
+    // en lugar de usar un ==, usamos ct_eq que siempre revisa todos los bytes aunque difieran.
     esperado.as_bytes().ct_eq(calculado.as_bytes()).into()
 }
 

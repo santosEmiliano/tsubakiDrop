@@ -3,7 +3,7 @@
 ## Módulos y responsables
 | Archivo en `src/` | Rol |
 |---|---|
-| `evento.rs`, `error.rs`, `paquete.rs`, `acuse.rs` (tipos) | Común |
+| `evento.rs`, `error.rs`, `codificacion.rs`, `paquete.rs`, `acuse.rs` (tipos) | Común |
 | `cripto/hashes.rs`, `cripto/camellia_gcm.rs`, `cripto/rsa_llaves.rs`, `emisor_flujo.rs` | Emisor |
 | `receptor_flujo.rs`, firma del acuse | Receptor |
 | `red/servidor.rs`, `red/cliente.rs`, `red/mac.rs`, `red/descubrimiento.rs`, `red/emparejamiento.rs` | Red |
@@ -128,6 +128,11 @@ pub fn firmar_pss(k: &RsaPrivateKey, datos: &[u8]) -> Result<Vec<u8>, ErrorCanal
 pub fn verificar_pss(p: &RsaPublicKey, datos: &[u8], firma: &[u8]) -> Result<(), ErrorCanal>;
 ```
 `ErrorCanal`: `Cripto`, `Formato`, `Red`, `Io` (cada una con su mensaje) y `Validacion { paso, motivo }`.
+
+## Avisos hacia la interfaz
+Los flujos reciben `avisar: &mut dyn FnMut(Avance)`, donde `Avance` es `Paso(Evento)` o `Bytes { hechos, total }`. El servidor manda `AvisoServidor` por un canal: `Solicitud`, `RegistroPendiente`, `Recibiendo` y `Error`. Las firmas completas están en el código.
+
+La fecha del paquete se acepta con hasta 30 minutos de diferencia contra el momento en que empezó la recepción.
 
 ## Descubrimiento (UDP 7879)
 - El receptor manda cada segundo, por broadcast: `{"app": "tsubakidrop/1", "nombre", "puerto", "huella"}`.

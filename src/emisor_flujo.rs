@@ -12,6 +12,7 @@ use rsa::RsaPublicKey; // Llave pública del receptor
 use std::fs::{self, File}; // Archivos
 use std::io::{self, BufReader, BufWriter, Read, Write}; // Leer y escribir con búfer
 use std::path::{Path, PathBuf}; // Path es una ruta prestada, PathBuf es una ruta propia
+use std::time::SystemTime; // Una fecha y hora del sistema, como la de última modificación de un archivo
 
 // Lo que se va a enviar, solo una de las dos opciones
 pub enum Contenido {
@@ -55,7 +56,7 @@ fn armar(
 ) -> Result<(), ErrorCanal> {
     // 1.- revisar qué se va a enviar 
     *paso = PASOS_EMISOR[0]; // El * entra a la referencia para cambiar el valor de afuera
-    let (nombre, tamano) = capturar(contenido)?;
+    let (nombre, tamano, estado) = capturar(contenido)?; // estado: cómo estaba el archivo, para revisar después que no cambió
     let descripcion = if nombre.is_empty() { "mensaje de texto".to_string() } else { format!("archivo \"{nombre}\"") };
     avisar(Avance::Paso(Evento::ok(*paso, format!("{descripcion}, {tamano} bytes"))));
 
@@ -78,6 +79,9 @@ fn armar(
     let claro = io::Cursor::new(lp(&[nombre.as_bytes()])).chain(ConAvance::nuevo(abrir(contenido)?, tamano, avisar));
     let salida = BufWriter::new(File::create(temporal)?); // BufWriter junta escrituras chicas en grandes, es más rápido
     camellia_gcm::cifrar(&llave, &prefijo, &aad, claro, salida)?;
+
+    // El archivo se leyó dos veces (SHA-384 y cifrado). Si alguien lo cambió en medio, el hash no correspondería a lo cifrado
+    comprobar_sin_cambios(contenido, &estado)?;
 
     // La llave de Camellia se cierra con la pública del receptor: solo su privada la abre
     let password_cifrado = rsa_llaves::cifrar_oaep(publica_receptor, &llave)?;
@@ -118,10 +122,27 @@ fn armar(
     Ok(())
 }
 
-// Paso 2 devuelve el nombre del archivo (vacío en un texto) y cuántos bytes mide el contenido
-fn capturar(contenido: &Contenido) -> Result<(String, u64), ErrorCanal> {
+// Lo que se recuerda de un archivo al capturarlo, para comprobar al final que nadie lo cambió
+#[derive(Debug, PartialEq)] // Se puede imprimir y comparar con ==
+struct EstadoArchivo {
+    tamano: u64, // Bytes que medía
+    modificado: Option<SystemTime>, // Cuándo se modificó por última vez. None si el sistema no lo informa
+}
+
+impl EstadoArchivo {
+    // Lee el estado actual del archivo en el disco
+    fn leer(ruta: &Path) -> Result<Self, ErrorCanal> {
+        let datos = fs::metadata(ruta)?;
+        // .ok() convierte el Result en Option: si el sistema no da la fecha, queda None en vez de error
+        Ok(Self { tamano: datos.len(), modificado: datos.modified().ok() })
+    }
+}
+
+// Paso 2 devuelve el nombre del archivo (vacío en un texto), cuántos bytes mide el contenido
+// y el estado del archivo (None en un texto, porque un texto en memoria no puede cambiar solo)
+fn capturar(contenido: &Contenido) -> Result<(String, u64, Option<EstadoArchivo>), ErrorCanal> {
     match contenido {
-        Contenido::Texto(texto) => Ok((String::new(), texto.len() as u64)), // len da los bytes del texto
+        Contenido::Texto(texto) => Ok((String::new(), texto.len() as u64, None)), // len da los bytes del texto
         Contenido::Archivo(ruta) => {
             let datos = fs::metadata(ruta)?; // Información del archivo
             if !datos.is_file() {
@@ -132,9 +153,20 @@ fn capturar(contenido: &Contenido) -> Result<(String, u64), ErrorCanal> {
             }
             // file_name da solo el nombre, sin la carpeta. to_string_lossy cambia por "?" lo que no sea texto válido
             let nombre = ruta.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            Ok((nombre, datos.len()))
+            Ok((nombre, datos.len(), Some(EstadoArchivo::leer(ruta)?)))
         }
     }
+}
+
+// Da error si el archivo ya no mide lo mismo o se modificó desde que se capturó
+fn comprobar_sin_cambios(contenido: &Contenido, antes: &Option<EstadoArchivo>) -> Result<(), ErrorCanal> {
+    // if let con dos patrones a la vez: solo entra si es un archivo Y se guardó su estado
+    if let (Contenido::Archivo(ruta), Some(antes)) = (contenido, antes) {
+        if EstadoArchivo::leer(ruta)? != *antes { // El * saca el valor de la referencia para compararlo
+            return Err(ErrorCanal::Formato("el archivo cambió mientras se preparaba el envío, inténtalo de nuevo".to_string()));
+        }
+    }
+    Ok(())
 }
 
 // Abre el contenido para leerlo desde el principio. Se llama dos veces: una para el SHA-384 y otra para cifrar.
@@ -368,6 +400,21 @@ mod pruebas {
         assert!(r.is_err());
         assert!(matches!(avisos.last(), Some(Avance::Paso(e)) if e.paso == "2 Captura" && !e.ok)); // matches! revisa si el valor tiene esa forma
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    // Si el archivo cambia después de capturarlo, se detecta; si sigue igual, pasa
+    fn detecta_un_archivo_que_cambio() {
+        let dir = carpeta_temporal();
+        let ruta = dir.join("nota.txt");
+        std::fs::write(&ruta, b"version original").unwrap();
+        let contenido = Contenido::Archivo(ruta.clone());
+
+        let (_, _, estado) = capturar(&contenido).unwrap(); // Lo que se recuerda del archivo en el paso 2
+        assert!(comprobar_sin_cambios(&contenido, &estado).is_ok()); // Nadie lo tocó
+        std::fs::write(&ruta, b"alguien lo cambio a la mitad del envio").unwrap();
+        assert!(comprobar_sin_cambios(&contenido, &estado).is_err()); // Ahora mide distinto
         let _ = std::fs::remove_dir_all(&dir);
     }
 

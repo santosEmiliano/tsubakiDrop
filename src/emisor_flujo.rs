@@ -13,6 +13,7 @@ use std::fs::{self, File}; // Archivos
 use std::io::{self, BufReader, BufWriter, Read, Write}; // Leer y escribir con búfer
 use std::path::{Path, PathBuf}; // Path es una ruta prestada, PathBuf es una ruta propia
 use std::time::SystemTime; // Una fecha y hora del sistema, como la de última modificación de un archivo
+use zeroize::Zeroizing; // Envoltorio que llena de ceros lo que guarda cuando deja de usarse
 
 // Lo que se va a enviar, solo una de las dos opciones
 pub enum Contenido {
@@ -67,7 +68,9 @@ fn armar(
 
     // 3.- Cifrado: Camellia-GCM para el contenido y RSA para la llave 
     *paso = PASOS_EMISOR[2];
-    let llave: [u8; 32] = rand::random(); // Llave nueva al azar para este mensaje, nunca se reutiliza
+    // Llave nueva al azar para este mensaje, nunca se reutiliza. Zeroizing la sobrescribe con ceros al terminar la
+    // función, así no se queda en la memoria RAM donde otro programa o un volcado de memoria podría encontrarla
+    let llave = Zeroizing::new(rand::random::<[u8; 32]>()); // ::<[u8; 32]> le dice a random qué tipo generar
     let prefijo: [u8; 7] = rand::random(); // Prefijo del nonce, también nuevo
     let id = uuid::Uuid::new_v4().to_string(); // Identificador único del envío
     let fecha = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
@@ -84,7 +87,7 @@ fn armar(
     comprobar_sin_cambios(contenido, &estado)?;
 
     // La llave de Camellia se cierra con la pública del receptor: solo su privada la abre
-    let password_cifrado = rsa_llaves::cifrar_oaep(publica_receptor, &llave)?;
+    let password_cifrado = rsa_llaves::cifrar_oaep(publica_receptor, &llave[..])?; // [..] presta los 32 bytes como lista de bytes &[u8]
     avisar(Avance::Paso(Evento::ok(*paso, "contenido con Camellia-256-GCM, llave con RSA-OAEP")));
 
     // 4.- huella del prefijo seguido de los bloques cifrados

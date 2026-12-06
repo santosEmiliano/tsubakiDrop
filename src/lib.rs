@@ -8,3 +8,4 @@ pub mod acuse;
 pub mod cripto;
 pub mod emisor_flujo;
 pub mod receptor_flujo;
+pub mod red;

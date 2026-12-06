@@ -31,3 +31,20 @@ pub fn tarjeta<R>(ui: &mut egui::Ui, contenido: impl FnOnce(&mut egui::Ui) -> R)
         })
         .inner // `show` regresa una respuesta; `.inner` es lo que regresó el closure
 }
+
+/// Rótulo pequeño en mayúsculas encima de una sección ("HUELLA DE MI LLAVE PÚBLICA").
+pub fn rotulo(ui: &mut egui::Ui, texto: &str) {
+    // `to_uppercase` regresa un String nuevo con todo en mayúsculas
+    ui.label(tema::fuerte(texto.to_uppercase(), 11.5).color(tema::TEXTO_SUAVE));
+}
+
+/// Pastilla con texto dorado sobre fondo oliva ("RSA 3072").
+pub fn chip(ui: &mut egui::Ui, texto: &str) {
+    Frame::new()
+        .fill(tema::CHIP)
+        .corner_radius(CornerRadius::same(255)) // Radio enorme = orillas completamente redondas
+        .inner_margin(Margin::symmetric(11, 4))
+        .show(ui, |ui| {
+            ui.label(tema::fuerte(texto, 12.0).color(tema::DORADO));
+        });
+}

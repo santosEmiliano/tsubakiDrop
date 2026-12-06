@@ -814,9 +814,13 @@ mod pruebas { // Solo se compila al correr los tests
         })
     }
 
-    // Arma un paquete real para la llave pública `para` y regresa su ruta
+    // Arma un paquete real para la llave pública `para`, firmado por el emisor de las pruebas
     fn paquete_real(contenido: &Contenido, para: &RsaPublicKey) -> PathBuf {
-        let (emisor, _, _) = llaves(); // El _ ignora las otras dos llaves
+        paquete_de(&llaves().0, contenido, para)
+    }
+
+    // Arma un paquete real firmado por quien se indique; sirve para armar el de un atacante
+    fn paquete_de(emisor: &Identidad, contenido: &Contenido, para: &RsaPublicKey) -> PathBuf {
         let destino = std::env::temp_dir().join(format!("tsubakidrop-real-{}.paquete", uuid::Uuid::new_v4()));
         armar_paquete(contenido, para, emisor, &destino, &mut |_| {}).expect("el emisor no pudo armar el paquete");
         destino
@@ -1458,5 +1462,57 @@ mod pruebas { // Solo se compila al correr los tests
 
         let _ = fs::remove_dir_all(&con_defensa.dir_recibidos);
         let _ = fs::remove_dir_all(&sin_defensa.dir_recibidos);
+    }
+
+    // ---------- Suplantación: por qué existe el modo defensa ----------
+
+    #[test]
+    // Un atacante arma un paquete COMPLETO con su propio contenido: su propia llave de Camellia,
+    // cerrada con la llave pública del receptor (que es pública), y los tres hashes bien calculados.
+    // Sin modo defensa, el receptor lo acepta como bueno. Con el modo encendido, falla en B
+    fn una_suplantacion_pasa_sin_defensa_y_falla_con_defensa() {
+        let atacante = &llaves().2; // Un equipo que el receptor nunca aprobó
+        let mensaje = Contenido::Texto("deposita a la cuenta 0000 del atacante".into());
+        let ruta = paquete_de(atacante, &mensaje, &llaves().1.publica);
+        let copia = ruta.with_extension("copia");
+        fs::copy(&ruta, &copia).unwrap();
+
+        // Sin modo defensa: pasa del 9 al 13 y el mensaje del atacante queda guardado
+        let mut sin_defensa = contexto();
+        let resultado = procesar_minutos_despues(&ruta, &mut sin_defensa, 1);
+        assert!(resultado.acuse.ok, "sin defensa la suplantación pasa");
+        let guardado = resultado.ruta_guardada.unwrap();
+        assert_eq!(fs::read_to_string(&guardado).unwrap(), "deposita a la cuenta 0000 del atacante");
+
+        // Con modo defensa: falla en B, antes de abrir nada, y no se guarda
+        let mut con_defensa = contexto_defensa();
+        let resultado = procesar_minutos_despues(&copia, &mut con_defensa, 1);
+        assert_eq!(resultado.acuse.paso_fallido.as_deref(), Some("B Firma"));
+        assert!(archivos_en(&con_defensa.dir_recibidos).is_empty());
+
+        let _ = fs::remove_dir_all(&sin_defensa.dir_recibidos);
+        let _ = fs::remove_dir_all(&con_defensa.dir_recibidos);
+    }
+
+    #[test]
+    // El atacante se hace pasar por el emisor real: pone su huella en el encabezado y vuelve a firmar
+    // con su propia llave. B verifica con la llave registrada del emisor real, y no cuadra
+    fn una_suplantacion_con_la_huella_del_emisor_real_falla_en_b() {
+        let atacante = &llaves().2;
+        let huella_real = rsa_llaves::huella(&llaves().0.publica);
+        let ruta = paquete_de(atacante, &Contenido::Texto("soy el emisor, créeme".into()), &llaves().1.publica);
+        alterar_encabezado(&ruta, |e| {
+            e.huella_emisor = huella_real; // Se presenta como el emisor aprobado
+            let firma = rsa_llaves::firmar_pss(&atacante.privada, &e.bytes_para_firmar()).unwrap();
+            e.firma = STANDARD.encode(firma); // Y firma todo de nuevo, con lo único que tiene: su llave
+        });
+
+        let mut ctx = contexto_defensa();
+        let resultado = procesar_minutos_despues(&ruta, &mut ctx, 1);
+
+        assert_eq!(resultado.acuse.paso_fallido.as_deref(), Some("B Firma"));
+        assert!(resultado.acuse.eventos.last().unwrap().detalle.contains("la firma no corresponde"));
+        assert!(archivos_en(&ctx.dir_recibidos).is_empty());
+        let _ = fs::remove_dir_all(&ctx.dir_recibidos);
     }
 }

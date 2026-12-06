@@ -27,6 +27,8 @@ tiny_http = "0.12"
 ureq = "2"
 # Archivos
 fs4 = { version = "1", default-features = false } # Solo para preguntar cuánto espacio libre hay en el disco
+# Ventana gráfica (solo la usa src/main.rs; la librería no sabe que existe)
+eframe = "0.38"
 
 [dev-dependencies]
 # Solo para las pruebas: GCM hecho a mano para comparar.

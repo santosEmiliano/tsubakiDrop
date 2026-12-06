@@ -1,0 +1,33 @@
+//! Piezas que se repiten en varias pantallas: el encabezado grande y las tarjetas.
+//! Así las cuatro pantallas se ven iguales sin copiar el mismo código.
+
+use super::tema; // `super` = el módulo de arriba (interfaz), de donde sacamos `tema`
+use eframe::egui::{self, CornerRadius, Frame, Margin, RichText, Stroke};
+
+/// Título grande en serif con una descripción corta debajo, como en el diseño.
+pub fn encabezado(ui: &mut egui::Ui, titulo: &str, descripcion: &str) {
+    ui.label(tema::titulo(titulo, 46.0)); // Título en Libre Caslon
+    ui.add_space(2.0); // Un poco de aire entre título y descripción
+    // `.wrap()` hace que la descripción baje de renglón en vez de salirse de la pantalla
+    ui.add(egui::Label::new(RichText::new(descripcion).size(16.0).color(tema::TEXTO_MEDIO)).wrap());
+    ui.add_space(18.0);
+}
+
+/// Dibuja una tarjeta (rectángulo redondeado con orilla) y pone adentro lo que mande
+/// `contenido`.
+///
+/// `contenido` es un closure: un pedazo de código que se pasa como parámetro.
+/// `impl FnOnce(&mut egui::Ui) -> R` significa "cualquier función que reciba un Ui
+/// y regrese algo de tipo R". Se llama una sola vez (por eso FnOnce).
+pub fn tarjeta<R>(ui: &mut egui::Ui, contenido: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    Frame::new()
+        .fill(tema::TARJETA) // Color de la cara
+        .stroke(Stroke::new(1.0, tema::BORDE)) // Orilla de 1 punto
+        .corner_radius(CornerRadius::same(tema::RADIO_TARJETA)) // Esquinas redondeadas
+        .inner_margin(Margin::same(18)) // Relleno interno
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width()); // Que ocupe todo el ancho disponible
+            contenido(ui) // Dibuja lo de adentro
+        })
+        .inner // `show` regresa una respuesta; `.inner` es lo que regresó el closure
+}

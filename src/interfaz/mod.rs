@@ -1,0 +1,151 @@
+//! Ventana principal de tsubakiDrop: la barra de arriba con las pestañas
+//! (Enviar, Recibir, Llaves, Bitácora) y debajo la pantalla elegida.
+//!
+//! Regla del contrato: la interfaz no hace criptografía ni red. Solo llama a la
+//! librería (`tsubakidrop::...`) desde otro hilo y muestra lo que le avisan.
+//! Así la ventana nunca se congela aunque se esté cifrando un archivo de 2 GB.
+
+pub mod piezas; // Encabezado, tarjetas y rótulos compartidos
+pub mod tema; // Colores y fuentes
+
+use eframe::egui::{self, Frame, Margin, RichText, Sense};
+
+/// Las cuatro pantallas de la ventana.
+// Clone + Copy: se copia como un número (es pequeño); PartialEq + Eq: se compara con ==
+// Debug: se puede imprimir con {:?} (lo usan las pruebas)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Seccion {
+    Enviar,
+    Recibir,
+    Llaves,
+    Bitacora,
+}
+
+impl Seccion {
+    /// Todas en el orden en que aparecen en la barra.
+    pub const TODAS: [Seccion; 4] = [Seccion::Enviar, Seccion::Recibir, Seccion::Llaves, Seccion::Bitacora];
+
+    /// Texto de la pestaña.
+    pub fn titulo(self) -> &'static str {
+        // `match` revisa cada caso posible; Rust obliga a cubrirlos todos
+        match self {
+            Seccion::Enviar => "Enviar",
+            Seccion::Recibir => "Recibir",
+            Seccion::Llaves => "Llaves",
+            Seccion::Bitacora => "Bitácora",
+        }
+    }
+}
+
+/// Estado de toda la ventana. egui la vuelve a dibujar completa en cada cuadro
+/// (unas 60 veces por segundo mientras algo cambia), leyendo de aquí qué mostrar.
+pub struct App {
+    seccion: Seccion, // Pestaña abierta
+    equipo: String,   // Nombre de esta computadora, para la barra de arriba
+}
+
+impl App {
+    /// Crea la ventana. `cc` trae el contexto de egui ya listo para configurarlo.
+    pub fn nueva(cc: &eframe::CreationContext<'_>) -> Self {
+        tema::aplicar(&cc.egui_ctx); // Fuentes y colores
+        Self { seccion: Seccion::Enviar, equipo: nombre_equipo() }
+    }
+
+    /// Barra de arriba: nombre de la app, pestañas y el nombre del equipo a la derecha.
+    fn barra(&mut self, ui: &mut egui::Ui) {
+        // `horizontal` acomoda lo de adentro en una fila
+        ui.horizontal(|ui| {
+            ui.label(tema::titulo("tsubakiDrop", 26.0));
+            ui.add_space(28.0);
+            // Recorremos las cuatro pestañas; si le dan clic a una, la abrimos
+            for s in Seccion::TODAS {
+                if pestana(ui, s.titulo(), s == self.seccion) {
+                    self.seccion = s;
+                }
+            }
+            // `right_to_left` acomoda desde la orilla derecha hacia la izquierda
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(format!("Este equipo: {}", self.equipo)).color(tema::TEXTO_MEDIO));
+            });
+        });
+    }
+}
+
+/// Dibuja una pestaña y regresa `true` si le dieron clic.
+/// La activa va en crema con un punto rosa a la izquierda; las demás, en gris verdoso.
+fn pestana(ui: &mut egui::Ui, texto: &str, activa: bool) -> bool {
+    // Elegimos letra y color según si está activa (if como expresión: regresa un valor)
+    let rich = if activa {
+        tema::fuerte(texto, 15.5).color(tema::TEXTO)
+    } else {
+        RichText::new(texto).size(15.5).color(tema::TEXTO_MEDIO)
+    };
+    ui.add_space(14.0); // Espacio donde va el punto
+    // Label con `Sense::click()` = una etiqueta a la que se le puede dar clic
+    let resp = ui.add(egui::Label::new(rich).sense(Sense::click()));
+    if activa {
+        // Pintamos el punto a mano: un círculo relleno a 9 puntos a la izquierda del texto
+        let centro = egui::pos2(resp.rect.left() - 9.0, resp.rect.center().y);
+        ui.painter().circle_filled(centro, 3.5, tema::ROSA);
+    }
+    // Manita al pasar el mouse, para que se note que se puede dar clic
+    resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
+    resp.clicked()
+}
+
+/// Nombre de la computadora según Windows (COMPUTERNAME) o Linux/macOS (HOSTNAME).
+fn nombre_equipo() -> String {
+    std::env::var("COMPUTERNAME") // Result: Ok(nombre) o Err si no existe la variable
+        .or_else(|_| std::env::var("HOSTNAME")) // Si falló, prueba la otra
+        .unwrap_or_else(|_| "sin nombre".into()) // Si las dos fallan, un texto fijo
+}
+
+/// Mientras la pantalla de una sección no exista, se ve este aviso.
+fn pendiente(ui: &mut egui::Ui, seccion: Seccion, quien: &str) {
+    piezas::encabezado(ui, seccion.titulo(), "Esta pantalla todavía no está lista.");
+    piezas::tarjeta(ui, |ui| {
+        ui.label(RichText::new(format!("La arma {quien}.")).color(tema::TEXTO_MEDIO));
+    });
+}
+
+// `impl eframe::App for App` = "App cumple con lo que eframe pide de una aplicación".
+// eframe llama `ui` en cada cuadro que dibuja.
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // Panel fijo arriba con la barra. El `_` de `_frame` le dice a Rust que no lo usamos
+        egui::Panel::top("barra")
+            .show_separator_line(false) // Sin la línea que egui pone debajo del panel
+            .frame(Frame::new().fill(tema::FONDO).inner_margin(Margin { left: 40, right: 40, top: 22, bottom: 8 }))
+            .show(ui, |ui| self.barra(ui));
+
+        // El resto de la ventana: la pantalla de la sección elegida, con barra de
+        // desplazamiento por si no cabe
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(tema::FONDO).inner_margin(Margin { left: 40, right: 40, top: 14, bottom: 24 }))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.seccion {
+                    Seccion::Enviar => pendiente(ui, Seccion::Enviar, "el encargado de emisor"),
+                    Seccion::Recibir => pendiente(ui, Seccion::Recibir, "el encargado de receptor"),
+                    Seccion::Llaves => pendiente(ui, Seccion::Llaves, "el encargado de emisor"),
+                    Seccion::Bitacora => pendiente(ui, Seccion::Bitacora, "el encargado de receptor"),
+                });
+            });
+    }
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    #[test]
+    fn las_pestanas_van_en_el_orden_del_diseno() {
+        // `.map(..)` aplica la función a cada elemento y arma un arreglo nuevo
+        let titulos = Seccion::TODAS.map(Seccion::titulo);
+        assert_eq!(titulos, ["Enviar", "Recibir", "Llaves", "Bitácora"]);
+    }
+
+    #[test]
+    fn el_nombre_del_equipo_nunca_queda_vacio() {
+        assert!(!nombre_equipo().is_empty());
+    }
+}

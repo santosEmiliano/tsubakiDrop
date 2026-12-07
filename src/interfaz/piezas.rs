@@ -66,15 +66,20 @@ pub fn boton_contorno(ui: &mut egui::Ui, texto: &str) -> egui::Response {
 pub fn flor(ui: &mut egui::Ui, radio: f32) {
     // Reservamos un cuadrito del tamaño de la flor; `Sense::hover()` = no se le da clic
     let (rect, _) = ui.allocate_exact_size(egui::vec2(radio * 2.0, radio * 2.0), egui::Sense::hover());
-    let centro = rect.center();
-    let pintor = ui.painter();
+    pintar_flor(ui.painter(), rect.center(), radio);
+}
+
+/// Pinta la flor en un punto exacto, sin reservar espacio en la fila (la usa el radar,
+/// que acomoda las flores a mano).
+pub fn pintar_flor(pintor: &egui::Painter, centro: egui::Pos2, radio: f32) {
     // `0..5` = 0, 1, 2, 3, 4: un pétalo por vuelta
     for i in 0..5 {
         // Ángulo de cada pétalo: una vuelta completa (TAU = 2π) entre 5, empezando arriba
         let angulo = i as f32 * std::f32::consts::TAU / 5.0 - std::f32::consts::FRAC_PI_2;
-        // Posición del pétalo: a media distancia del centro, en esa dirección
-        let p = centro + egui::vec2(angulo.cos(), angulo.sin()) * radio * 0.5;
-        pintor.circle_filled(p, radio * 0.5, tema::ROJO);
+        // Posición del pétalo: a poco más de media distancia del centro, en esa dirección.
+        // Los pétalos se enciman solo un poco, así se notan las muescas entre ellos
+        let p = centro + egui::vec2(angulo.cos(), angulo.sin()) * radio * 0.58;
+        pintor.circle_filled(p, radio * 0.42, tema::ROJO);
     }
     pintor.circle_filled(centro, radio * 0.22, tema::DORADO_CLARO); // El centro
 }

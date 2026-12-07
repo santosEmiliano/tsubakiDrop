@@ -5,12 +5,15 @@
 //! librería (`tsubakidrop::...`) desde otro hilo y muestra lo que le avisan.
 //! Así la ventana nunca se congela aunque se esté cifrando un archivo de 2 GB.
 
+pub mod cercanos; // Equipos que se anuncian en la red
+pub mod enviar; // Pantalla Enviar
 pub mod identidad; // Carga de las llaves RSA en otro hilo
 pub mod llaves; // Pantalla Llaves
 pub mod piezas; // Encabezado, tarjetas y rótulos compartidos
 pub mod tema; // Colores y fuentes
 
 use eframe::egui::{self, Frame, Margin, RichText, Sense};
+use std::time::{Duration, Instant};
 
 /// Las cuatro pantallas de la ventana.
 // Clone + Copy: se copia como un número (es pequeño); PartialEq + Eq: se compara con ==
@@ -46,6 +49,8 @@ pub struct App {
     equipo: String,   // Nombre de esta computadora, para la barra de arriba
     identidad: identidad::CargaIdentidad, // Las llaves RSA de este equipo (se cargan en otro hilo)
     llaves: llaves::PantallaLlaves, // Lo que recuerda la pantalla Llaves
+    cercanos: cercanos::Cercanos,   // Equipos que se anuncian en la red (escuchados en otro hilo)
+    enviar: enviar::PantallaEnviar, // Lo que recuerda la pantalla Enviar
 }
 
 impl App {
@@ -64,6 +69,9 @@ impl App {
             equipo: nombre_equipo(),
             identidad,
             llaves: Default::default(), // Valor inicial de PantallaLlaves (nada copiado)
+            // Escucha los anuncios en el puerto UDP del contrato (7879)
+            cercanos: cercanos::Cercanos::iniciar(tsubakidrop::red::PUERTO_DESCUBRIMIENTO),
+            enviar: Default::default(),
         }
     }
 
@@ -129,6 +137,12 @@ fn pendiente(ui: &mut egui::Ui, seccion: Seccion, quien: &str) {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.identidad.revisar(); // ¿Ya terminó de cargar las llaves?
+        self.cercanos.revisar(Instant::now()); // Recoge anuncios nuevos y quita a los que se fueron
+        // Los anuncios llegan por la red sin que nadie mueva el mouse, y egui solo redibuja
+        // cuando pasa algo. Mientras se ve Enviar, pedimos un redibujo cada medio segundo
+        if self.seccion == Seccion::Enviar {
+            ui.ctx().request_repaint_after(Duration::from_millis(500));
+        }
 
         // Panel fijo arriba con la barra. El `_` de `_frame` le dice a Rust que no lo usamos
         egui::Panel::top("barra")
@@ -142,7 +156,7 @@ impl eframe::App for App {
             .frame(Frame::new().fill(tema::FONDO).inner_margin(Margin { left: 40, right: 40, top: 14, bottom: 24 }))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.seccion {
-                    Seccion::Enviar => pendiente(ui, Seccion::Enviar, "el encargado de emisor"),
+                    Seccion::Enviar => enviar::mostrar(ui, &mut self.enviar, &self.cercanos),
                     Seccion::Recibir => pendiente(ui, Seccion::Recibir, "el encargado de receptor"),
                     Seccion::Llaves => llaves::mostrar(ui, &self.identidad.estado, &mut self.llaves),
                     Seccion::Bitacora => pendiente(ui, Seccion::Bitacora, "el encargado de receptor"),

@@ -11,6 +11,7 @@
 //! para forzar que salga cierto código.
 
 use crate::codificacion::lp; // Une los campos anteponiendo su largo, para que no se confundan los cortes
+use crate::cripto::rsa_llaves; // Para leer la llave del emisor y verificar su firma
 use sha2::{Digest, Sha256}; // Sha256: la función hash; Digest: el trait que le da el método digest
 
 /// SHA-256 del nonce del emisor.
@@ -30,6 +31,15 @@ pub fn texto_a_firmar(
     nonce_receptor: &[u8; 32],
 ) -> Vec<u8> {
     lp(&[pem_emisor.as_bytes(), pem_receptor.as_bytes(), nonce_emisor, nonce_receptor])
+}
+
+/// ¿La firma es del dueño de esa llave pública, sobre ese texto?
+// Demuestra que quien pide emparejarse tiene la llave privada, y no solo copió una llave pública ajena.
+// Está aquí para que el servidor no tenga que saber de RSA
+pub fn firma_valida(pem_emisor: &str, texto: &[u8], firma: &[u8]) -> bool {
+    rsa_llaves::publica_desde_pem(pem_emisor)
+        .and_then(|publica| rsa_llaves::verificar_pss(&publica, texto, firma)) // Solo si el PEM se pudo leer
+        .is_ok() // Cualquier error (PEM ilegible o firma mala) es "no"
 }
 
 // Los 6 dígitos que ven las dos personas

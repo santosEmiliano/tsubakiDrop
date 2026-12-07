@@ -6,7 +6,7 @@
 
 use super::tema; // Los colores del proyecto
 use eframe::egui::{self, vec2, Color32, Pos2, Shape, Stroke, Vec2};
-use std::f32::consts::TAU; // TAU = 2π, una vuelta completa en radianes
+use std::f32::consts::{PI, TAU}; // PI = media vuelta y TAU = 2π, una vuelta completa, en radianes
 
 /// Medida del dibujo original: Todo se escala a partir de un cuadro de 520 × 520.
 const LADO_BASE: f32 = 520.0;
@@ -16,6 +16,9 @@ const FUNDIDO: f64 = 0.5;
 
 /// Cuánto tarda la flor en caer cuando un paso falla.
 const CAIDA: f64 = 1.4;
+
+/// Cuánto tardan A y B en dormirse cuando se apaga el modo defensa.
+const DORMIR: f64 = 0.9;
 
 /// Café del pétalo marchito y naranja de su orilla (no están en el tema).
 const MARCHITO: Color32 = Color32::from_rgb(0x5e, 0x3b, 0x24);
@@ -297,29 +300,45 @@ impl Camelia {
         let mut moviendo = self.caida.is_some_and(|desde| ahora - desde < CAIDA);
         for (i, &(estado, desde)) in self.petalos.iter().enumerate() {
             let t = ahora - desde;
-            let angulo = i as f32 * TAU / 7.0;
-            let contorno: Vec<Pos2> = contorno_petalo(centro, angulo, cierre).into_iter().map(mueve).collect();
-            let (relleno, orilla) = colores_petalo(estado, t, ahora);
+            // Al dormirse (A y B cuando se apaga el modo defensa) el pétalo se mece, se encoge un poco y
+            // se vacía. `dormir` va de 0 a 1, B arranca un poco después que A, y en los demás vale 1 (quieto)
+            let dormir = if estado == Petalo::Dormido { sale(progreso(t - 0.08 * i as f64, DORMIR)) } else { 1.0 };
+            let meneo = 0.14 * (1.0 - dormir).powi(2) * (dormir * 3.0 * PI).sin(); // Va, regresa y se pasa, cada vez menos
+            let angulo = i as f32 * TAU / 7.0 + meneo;
+            let tamano = cierre * (1.0 - 0.08 * (dormir * PI).sin()); // Se encoge a la mitad y regresa
+            let contorno: Vec<Pos2> = contorno_petalo(centro, angulo, tamano).into_iter().map(mueve).collect();
+            let (relleno, orilla) = if dormir < 1.0 {
+                // Mientras se duerme, el rojo de "lleno" se va vaciando hasta el color de la tarjeta
+                (mezcla(tema::ROJO, tema::TARJETA, dormir), mezcla(tema::ROSA, tema::REJILLA, dormir))
+            } else {
+                colores_petalo(estado, t, ahora)
+            };
             // Dormida, la flor se oscurece un poco: Se mezcla con el fondo
             let relleno = con_alfa(mezcla(relleno, tema::FONDO, 0.22 * (1.0 - v)), alfa);
-            let orilla = con_alfa(mezcla(orilla, tema::FONDO, 0.3 * (1.0 - v)), alfa);
+            let orilla = mezcla(orilla, tema::FONDO, 0.3 * (1.0 - v));
             if estado == Petalo::Dormido {
-                // Dormido: Sin relleno de color y con la orilla punteada
-                pintor.add(Shape::convex_polygon(contorno.clone(), relleno, Stroke::NONE));
+                // Dormido: Sin relleno de color y con la orilla punteada. Mientras se duerme, la orilla sólida
+                // se apaga al mismo tiempo que aparece la punteada, y la vena se desvanece
+                pintor.add(Shape::convex_polygon(contorno.clone(), relleno, Stroke::new(1.4 * escala, con_alfa(orilla, (1.0 - dormir) * alfa))));
                 let mut cerrada = contorno.clone();
                 cerrada.push(contorno[0]);
-                pintor.extend(Shape::dashed_line(&cerrada, Stroke::new(1.4 * escala, orilla), 4.0 * escala, 5.0 * escala));
+                pintor.extend(Shape::dashed_line(&cerrada, Stroke::new(1.4 * escala, con_alfa(orilla, dormir * alfa)), 4.0 * escala, 5.0 * escala));
+                if dormir < 1.0 {
+                    let base = petalo_en(centro, angulo, tamano, vec2(0.0, -14.0));
+                    let punta = petalo_en(centro, angulo, tamano, vec2(0.0, -120.0));
+                    pintor.line_segment([mueve(base), mueve(punta)], Stroke::new(2.0 * escala, con_alfa(tema::ROJO_OSCURO, alfa * 0.8 * (1.0 - dormir))));
+                }
             } else {
-                pintor.add(Shape::convex_polygon(contorno, relleno, Stroke::new(1.4 * escala, orilla)));
+                pintor.add(Shape::convex_polygon(contorno, relleno, Stroke::new(1.4 * escala, con_alfa(orilla, alfa))));
                 if estado == Petalo::Lleno || estado == Petalo::Marchito {
                     // La vena: Una línea del centro hacia la punta
-                    let base = petalo_en(centro, angulo, cierre, vec2(0.0, -14.0));
-                    let punta = petalo_en(centro, angulo, cierre, vec2(0.0, -120.0));
+                    let base = petalo_en(centro, angulo, tamano, vec2(0.0, -14.0));
+                    let punta = petalo_en(centro, angulo, tamano, vec2(0.0, -120.0));
                     let vena = if estado == Petalo::Lleno { tema::ROJO_OSCURO } else { NARANJA };
                     pintor.line_segment([mueve(base), mueve(punta)], Stroke::new(2.0 * escala, con_alfa(vena, alfa * 0.8)));
                 }
             }
-            moviendo |= t < FUNDIDO || estado == Petalo::EnCurso; // EnCurso late sin parar
+            moviendo |= t < FUNDIDO || dormir < 1.0 || estado == Petalo::EnCurso; // EnCurso late sin parar
         }
 
         // El centro dorado con su anillo de estambres. Despierta brilla, dormida se vuelve opaca

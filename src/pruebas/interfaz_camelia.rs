@@ -135,3 +135,17 @@ fn repetir_la_senal_no_reinicia_los_rayos() {
     camelia.senal(false, 12.0);
     assert_eq!(camelia.senal, (false, 12.0));
 }
+
+#[test]
+// Cuando A se duerme (se apagó el modo defensa) se anima un momento y después se queda quieto
+fn dormir_un_petalo_se_anima_y_termina() {
+    let ctx = egui::Context::default();
+    let mut camelia = Camelia::nueva();
+    camelia.petalo(0, Petalo::Dormido, 0.0);
+    for (segundo, se_mueve) in [(0.3, true), (5.0, false)] {
+        let mut cuadro = ctx.run_ui(egui::RawInput { time: Some(segundo), ..Default::default() }, |ui| {
+            assert_eq!(camelia.dibujar(ui, 300.0), se_mueve, "a los {segundo} s");
+        });
+        cuadro.textures_delta.clear(); // Sin ventana nadie sube las texturas: Se descartan a mano
+    }
+}

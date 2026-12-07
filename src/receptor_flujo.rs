@@ -1,6 +1,6 @@
 //! Validaciones A, B y 9 a 13.
 
-use crate::acuse::Acuse; // La respuesta que se devuelve
+use crate::acuse::{self, Acuse}; // La respuesta que se devuelve y su firma
 use crate::cripto::rsa_llaves::{self, Identidad}; // Las llaves de este equipo y las funciones de RSA
 use crate::cripto::{camellia_gcm, hashes}; // El descifrado por bloques, los hashes y la comparación en tiempo constante
 use crate::error::ErrorCanal; // El tipo de error de la librería
@@ -37,8 +37,8 @@ pub struct Resultado {
 }
 
 /// `ahora` es el momento en que empezó a llegar el paquete. Nunca hace panic.
-// &mut ctx porque anota lo visto. No devuelve Result, un fallo también produce un acuse
-pub fn procesar(cuerpo: &Path, ctx: &mut ContextoReceptor, ahora: DateTime<Utc>, avisar: &mut dyn FnMut(Avance)) -> Resultado {
+// &mut ctx porque anota lo visto. Un fallo de validación también produce un acuse; Err solo si no se pudo firmar
+pub fn procesar(cuerpo: &Path, ctx: &mut ContextoReceptor, ahora: DateTime<Utc>, avisar: &mut dyn FnMut(Avance)) -> Result<Resultado, ErrorCanal> {
     // El acuse lleva el SHA-512 de todo lo que llegó, aunque venga mal formado.
     // and_then encadena dos cosas que pueden fallar; unwrap_or_default deja "" si no se pudo leer
     let sha512_paquete = File::open(cuerpo).ok().and_then(|f| hashes::sha512_hex(BufReader::new(f)).ok()).unwrap_or_default();
@@ -58,9 +58,9 @@ pub fn procesar(cuerpo: &Path, ctx: &mut ContextoReceptor, ahora: DateTime<Utc>,
     let _ = fs::remove_file(cuerpo);
     let _ = fs::remove_file(&temporal);
 
-    match resultado {
+    let mut salida = match resultado {
         Ok(ruta) => Resultado {
-            acuse: Acuse { id, sha512_paquete, ok: true, paso_fallido: None, eventos, firma: String::new() }, // La firma llega con #8
+            acuse: Acuse { id, sha512_paquete, ok: true, paso_fallido: None, eventos, firma: String::new() }, // La firma se llena abajo
             ruta_guardada: Some(ruta),
         },
         Err(e) => {
@@ -77,7 +77,17 @@ pub fn procesar(cuerpo: &Path, ctx: &mut ContextoReceptor, ahora: DateTime<Utc>,
                 ruta_guardada: None,
             }
         }
+    };
+
+    // El acuse se firma pase o no pase, para que el emisor pueda confiar también en un fallo
+    if let Err(e) = acuse::firmar(&mut salida.acuse, &ctx.identidad.privada) {
+        // Sin firma el emisor no puede confiar en la respuesta: no se deja nada guardado
+        if let Some(ruta) = &salida.ruta_guardada {
+            let _ = fs::remove_file(ruta);
+        }
+        return Err(e); // Quien atienda la conexión decide qué responder
     }
+    Ok(salida)
 }
 
 /// Los pasos en orden. Regresa la ruta donde quedó guardado el mensaje.
@@ -991,7 +1001,7 @@ mod pruebas { // Solo se compila al correr los tests
     // Procesa un paquete y regresa el resultado junto con todos los avisos que mandó
     fn procesar_con_avisos(ruta: &Path, ctx: &mut ContextoReceptor) -> (Resultado, Vec<Avance>) {
         let mut avisos = Vec::new();
-        let resultado = procesar(ruta, ctx, ahora_fijo(), &mut |a| avisos.push(a));
+        let resultado = procesar(ruta, ctx, ahora_fijo(), &mut |a| avisos.push(a)).expect("no se pudo firmar el acuse");
         (resultado, avisos)
     }
 
@@ -1295,7 +1305,7 @@ mod pruebas { // Solo se compila al correr los tests
     // Procesa un paquete como si hubiera empezado a llegar `minutos` después de que se armó
     fn procesar_minutos_despues(ruta: &Path, ctx: &mut ContextoReceptor, minutos: i64) -> Resultado {
         let ahora = fecha_de(ruta) + chrono::Duration::minutes(minutos);
-        procesar(ruta, ctx, ahora, &mut |_| {})
+        procesar(ruta, ctx, ahora, &mut |_| {}).expect("no se pudo firmar el acuse")
     }
 
     #[test]
@@ -1371,7 +1381,7 @@ mod pruebas { // Solo se compila al correr los tests
         let ruta = paquete_para_receptor();
         alterar_encabezado(&ruta, |e| e.fecha = "ayer en la tarde".into());
 
-        let resultado = procesar(&ruta, &mut ctx, Utc::now(), &mut |_| {});
+        let resultado = procesar(&ruta, &mut ctx, Utc::now(), &mut |_| {}).expect("no se pudo firmar el acuse");
 
         assert_eq!(resultado.acuse.paso_fallido.as_deref(), Some("A Anti-repetición"));
         let _ = fs::remove_dir_all(&ctx.dir_recibidos);
@@ -1514,5 +1524,35 @@ mod pruebas { // Solo se compila al correr los tests
         assert!(resultado.acuse.eventos.last().unwrap().detalle.contains("la firma no corresponde"));
         assert!(archivos_en(&ctx.dir_recibidos).is_empty());
         let _ = fs::remove_dir_all(&ctx.dir_recibidos);
+    }
+
+    // ---------- Acuse firmado (#8) ----------
+
+    #[test]
+    // El acuse sale firmado tanto si pasa como si falla, y el emisor lo comprueba con la pública del receptor
+    fn el_acuse_sale_firmado_si_pasa_y_si_falla() {
+        let mut ctx = contexto();
+        let (bueno, _) = procesar_con_avisos(&paquete_para_receptor(), &mut ctx);
+        let (basura, _) = procesar_con_avisos(&temporal(b"esto no es un paquete"), &mut ctx);
+
+        assert!(bueno.acuse.ok && !basura.acuse.ok);
+        acuse::verificar(&bueno.acuse, &llaves().1.publica).expect("el acuse correcto debió verificarse");
+        acuse::verificar(&basura.acuse, &llaves().1.publica).expect("el acuse de fallo también va firmado");
+        let _ = fs::remove_dir_all(&ctx.dir_recibidos);
+    }
+
+    #[test]
+    // Si la firma falla, procesar devuelve Err y no deja archivos. Una llave de 512 bits es muy chica para PSS con SHA-256
+    fn sin_firma_da_error_y_no_deja_nada() {
+        let mut ctx = contexto();
+        let chica = RsaPrivateKey::new(&mut rand::thread_rng(), 512).unwrap();
+        ctx.identidad = Identidad { publica: chica.to_public_key(), privada: chica }; // to_public_key saca la pública de la privada
+        let ruta = temporal(b"esto no es un paquete");
+
+        let resultado = procesar(&ruta, &mut ctx, ahora_fijo(), &mut |_| {});
+
+        assert!(resultado.is_err());
+        assert!(!ruta.exists(), "el paquete debió borrarse");
+        assert!(archivos_en(&ctx.dir_recibidos).is_empty());
     }
 }

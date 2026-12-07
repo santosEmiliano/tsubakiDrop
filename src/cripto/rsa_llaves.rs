@@ -126,8 +126,11 @@ pub fn firmar_pss(k: &RsaPrivateKey, datos: &[u8]) -> Result<Vec<u8>, ErrorCanal
     // Blinded mezcla un número al azar en la operación para que el tiempo que tarda no delate la llave.
     // clone() copia la llave porque BlindedSigningKey se queda con ella
     let firmador = BlindedSigningKey::<Sha256>::new(k.clone());
-    // sign_with_rng hace SHA-256 de los datos y lo firma; PSS también mete azar. to_vec da los bytes de la firma
-    Ok(firmador.sign_with_rng(&mut rand::thread_rng(), datos).to_vec())
+    // try_sign_with_rng hace SHA-256 de los datos y lo firma; PSS también mete azar. Si no se puede firmar devuelve Err en vez de panic
+    let firma = firmador
+        .try_sign_with_rng(&mut rand::thread_rng(), datos)
+        .map_err(|_| ErrorCanal::Cripto("no se pudo firmar con RSA".to_string()))?;
+    Ok(firma.to_vec()) // to_vec da los bytes de la firma
 }
 
 // Comprueba con la pública. Ok(()) es válida, Err es inválida

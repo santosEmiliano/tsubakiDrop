@@ -9,8 +9,8 @@ use crate::paquete::{Encabezado, MAX_CONTENIDO, MAX_ENCABEZADO, TAM_BLOQUE, TAM_
 use base64::{engine::general_purpose::STANDARD, Engine}; // Base64 estándar, como lo escribe el emisor
 use chrono::{DateTime, Utc}; // Fecha y hora en UTC
 use rsa::{RsaPrivateKey, RsaPublicKey}; // La privada de este equipo y las públicas de los emisores
-use std::collections::{HashMap, HashSet}; // HashMap es un diccionario; HashSet, un conjunto sin repetidos
-use std::fs::{self, File, OpenOptions}; // Archivos; OpenOptions permite pedir "créalo solo si no existe"
+use std::collections::{HashMap, HashSet}; // HashMap es un diccionario, HashSet, un conjunto sin repetidos
+use std::fs::{self, File, OpenOptions}; // Archivos, OpenOptions permite pedir "créalo solo si no existe"
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write}; // Leer y escribir con búfer, saltar a una posición
 use std::path::{Path, PathBuf}; // Rutas de archivos
 use zeroize::Zeroizing; // Envoltorio que llena de ceros lo que guarda cuando deja de usarse
@@ -19,17 +19,17 @@ use zeroize::Zeroizing; // Envoltorio que llena de ceros lo que guarda cuando de
 // Un paquete con fecha más alejada que esto se rechaza
 pub const VENTANA_MINUTOS: i64 = 30;
 
-/// El mayor tamaño posible de los bloques cifrados: el contenido más grande permitido,
+/// El mayor tamaño posible de los bloques cifrados: El contenido más grande permitido,
 /// más la etiqueta de cada bloque y un bloque de sobra para el nombre del archivo.
 // u64 porque 4 GiB no cabe en un u32. "as u64" convierte el número al tipo u64
 const MAX_BLOQUES: u64 = MAX_CONTENIDO + (MAX_CONTENIDO / TAM_BLOQUE as u64 + 2) * TAM_ETIQUETA as u64 + TAM_BLOQUE as u64;
 
 /// Largo máximo, en bytes, del nombre que viene dentro del mensaje descifrado.
-// Un nombre más largo que esto no es un nombre: es un emisor tramposo intentando llenar la memoria
+// Un nombre más largo que esto no es un nombre: Es un emisor tramposo intentando llenar la memoria
 const MAX_NOMBRE_BYTES: usize = 4096;
 
 /// Largo máximo, en caracteres, del nombre con el que se guarda un archivo recibido.
-// Windows no acepta rutas muy largas; 120 deja espacio para la carpeta y para " (n)"
+// Windows no acepta rutas muy largas, 120 deja espacio para la carpeta y para " (n)"
 const MAX_NOMBRE: usize = 120;
 
 /// Nombre que se usa cuando del original no queda nada útil.
@@ -40,7 +40,7 @@ const NOMBRE_RESPALDO: &str = "archivo";
 const PROHIBIDOS: &[char] = &['<', '>', ':', '"', '|', '?', '*'];
 
 /// Nombres que Windows reserva para dispositivos, con o sin extensión.
-// "con.txt" no se puede crear en Windows: abriría la consola en vez de un archivo
+// "con.txt" no se puede crear en Windows: Abriría la consola en vez de un archivo
 const RESERVADOS: [&str; 22] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2",
     "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
@@ -53,7 +53,7 @@ pub struct ContextoReceptor {
     pub emisores: HashMap<String, RsaPublicKey>, // En quién confía
     /// Identificadores y nonces ya recibidos.
     pub vistos: HashSet<String>, // Para detectar repeticiones
-    pub modo_defensa: bool, // Encendido: se revisan A y B
+    pub modo_defensa: bool, // Encendido: Se revisan A y B
     pub dir_recibidos: PathBuf, // Carpeta donde se guarda lo recibido
 }
 
@@ -73,13 +73,13 @@ struct PaqueteLeido {
 }
 
 /// `ahora` es el momento en que empezó a llegar el paquete. Nunca hace panic.
-// &mut ctx porque anota lo visto. Un fallo de validación también produce un acuse; Err solo si no se pudo firmar
+// &mut ctx porque anota lo visto. Un fallo de validación también produce un acuse, Err solo si no se pudo firmar
 pub fn procesar(cuerpo: &Path, ctx: &mut ContextoReceptor, ahora: DateTime<Utc>, avisar: &mut dyn FnMut(Avance)) -> Result<Resultado, ErrorCanal> {
     // El acuse lleva el SHA-512 de todo lo que llegó, aunque venga mal formado.
-    // and_then encadena dos cosas que pueden fallar; unwrap_or_default deja "" si no se pudo leer
+    // and_then encadena dos cosas que pueden fallar, unwrap_or_default deja "" si no se pudo leer
     let sha512_paquete = File::open(cuerpo).ok().and_then(|f| hashes::sha512_hex(BufReader::new(f)).ok()).unwrap_or_default();
 
-    // Aquí se descifra antes de saber si el contenido es bueno. Nombre al azar: nada del emisor entra a esta ruta
+    // Aquí se descifra antes de saber si el contenido es bueno. Nombre al azar: Nada del emisor entra a esta ruta
     let temporal = ctx.dir_recibidos.join(format!(".tsubakidrop-{}.parcial", uuid::Uuid::new_v4()));
 
     let mut eventos = Vec::new(); // Las líneas de la bitácora que van en el acuse
@@ -89,12 +89,12 @@ pub fn procesar(cuerpo: &Path, ctx: &mut ContextoReceptor, ahora: DateTime<Utc>,
     // Todo el trabajo está en validar. Aquí solo se limpia y se arma el acuse, pase lo que pase
     let resultado = validar(cuerpo, ctx, ahora, &temporal, &mut eventos, &mut id, &mut paso_actual, avisar);
 
-    // Limpieza: el cifrado y el descifrado a medias se borran siempre. Si todo salió bien, el cifrado ya
+    // Limpieza: El cifrado y el descifrado a medias se borran siempre. Si todo salió bien, el cifrado ya
     // se borró en el paso 12 y el temporal ya se movió a recibidos, así que estos borrados no encuentran nada
     let _ = fs::remove_file(cuerpo);
     let _ = fs::remove_file(&temporal);
 
-    // El nonce de un paquete que pasó todo; se anota como visto hasta que el acuse quede firmado
+    // El nonce de un paquete que pasó todo, se anota como visto hasta que el acuse quede firmado
     let mut nonce_aprobado = None;
 
     let mut salida = match resultado {
@@ -106,7 +106,7 @@ pub fn procesar(cuerpo: &Path, ctx: &mut ContextoReceptor, ahora: DateTime<Utc>,
             }
         }
         Err(e) => {
-            // Una validación ya dice en qué paso falló; cualquier otro error se atribuye al paso en curso
+            // Una validación ya dice en qué paso falló, cualquier otro error se atribuye al paso en curso
             let (paso, detalle) = match e {
                 ErrorCanal::Validacion { paso, motivo } => (paso, motivo),
                 otro => (paso_actual.to_string(), otro.to_string()),
@@ -123,7 +123,7 @@ pub fn procesar(cuerpo: &Path, ctx: &mut ContextoReceptor, ahora: DateTime<Utc>,
 
     // El acuse se firma pase o no pase, para que el emisor pueda confiar también en un fallo
     if let Err(e) = acuse::firmar(&mut salida.acuse, &ctx.identidad.privada) {
-        // Sin firma el emisor no puede confiar en la respuesta: no se deja nada guardado
+        // Sin firma el emisor no puede confiar en la respuesta: No se deja nada guardado
         if let Some(ruta) = &salida.ruta_guardada {
             let _ = fs::remove_file(ruta);
         }
@@ -143,8 +143,8 @@ pub fn procesar(cuerpo: &Path, ctx: &mut ContextoReceptor, ahora: DateTime<Utc>,
 
 /// Los pasos en orden. Regresa la ruta donde quedó guardado el mensaje y el nonce del paquete,
 /// para que procesar lo anote como visto después de firmar el acuse.
-// clippy pide no pasar más de 7 parámetros; aquí son 8 porque procesar necesita recuperar id, eventos y paso.
-// ctx va sin mut: validar solo lee el contexto; quien anota lo visto es procesar
+// clippy pide no pasar más de 7 parámetros, aquí son 8 porque procesar necesita recuperar id, eventos y paso.
+// ctx va sin mut: `validar` solo lee el contexto, quien anota lo visto es `procesar`
 #[allow(clippy::too_many_arguments)]
 fn validar(
     cuerpo: &Path,
@@ -156,7 +156,7 @@ fn validar(
     paso: &mut &'static str, // Una referencia modificable a un texto fijo del programa
     avisar: &mut dyn FnMut(Avance),
 ) -> Result<(PathBuf, String), ErrorCanal> {
-    // Anota un paso que salió bien: va al acuse y a la interfaz
+    // Anota un paso que salió bien: Va al acuse y a la interfaz
     let mut listo = |paso: &str, detalle: &str, avisar: &mut dyn FnMut(Avance)| {
         let evento = Evento::ok(paso, detalle);
         avisar(Avance::Paso(evento.clone()));
@@ -168,7 +168,7 @@ fn validar(
     let leido = leer_encabezado(cuerpo)?;
     *id = leido.encabezado.id.clone();
 
-    // Modo defensa: dos pasos antes de los de la rúbrica. Apagado, se omiten para poder
+    // Modo defensa: Dos pasos antes de los de la rúbrica. Apagado, se omiten para poder
     // mostrar en la demo cada validación de la rúbrica por separado
     if ctx.modo_defensa {
         // A Anti-repetición
@@ -197,7 +197,7 @@ fn validar(
     let prefijo = paso_11_sha512(cuerpo, &leido, avisar)?;
     listo(paso, "coincide", avisar);
 
-    // 12 Descifrado: el temporal se crea dentro de la carpeta de recibidos, así moverlo al final no copia nada
+    // 12 Descifrado: El temporal se crea dentro de la carpeta de recibidos, así moverlo al final no copia nada
     *paso = PASOS_RECEPTOR[5];
     fs::create_dir_all(&ctx.dir_recibidos)?;
     let nombre = paso_12_descifrado(cuerpo, &leido, &llave, &prefijo, temporal, avisar)?;
@@ -214,7 +214,7 @@ fn validar(
     Ok((ruta, leido.encabezado.nonce))
 }
 
-/// Paso "Formato": lee el encabezado sin confiar en nada de lo que trae.
+/// Paso "Formato": Lee el encabezado sin confiar en nada de lo que trae.
 // Devuelve Result: Ok con lo leído, o Err(ErrorCanal::Formato) si el paquete viene mal
 fn leer_encabezado(cuerpo: &Path) -> Result<PaqueteLeido, ErrorCanal> {
     let mut archivo = File::open(cuerpo)?; // El ? regresa el error de archivo si no se pudo abrir
@@ -227,7 +227,7 @@ fn leer_encabezado(cuerpo: &Path) -> Result<PaqueteLeido, ErrorCanal> {
         .map_err(|_| formato("el paquete está vacío o no trae el largo del encabezado"))?; // map_err cambia el error por uno nuestro
     let largo = u32::from_be_bytes(largo_bytes) as u64; // Convierte los 4 bytes big-endian a número
 
-    // Se revisa el largo ANTES de reservar memoria: un largo de 4 GB tumbaría la app si se le creyera
+    // Se revisa el largo ANTES de reservar memoria: Un largo de 4 GB tumbaría la app si se le creyera
     if largo == 0 || largo > MAX_ENCABEZADO as u64 {
         return Err(formato(&format!("el encabezado dice medir {largo} bytes; debe medir de 1 a {MAX_ENCABEZADO}")));
     }
@@ -235,7 +235,7 @@ fn leer_encabezado(cuerpo: &Path) -> Result<PaqueteLeido, ErrorCanal> {
         return Err(formato("el encabezado está cortado")); // Dice medir más de lo que llegó
     }
 
-    // Ya se sabe que el largo es razonable: se lee el JSON completo
+    // Ya se sabe que el largo es razonable: Se lee el JSON completo
     let mut json = vec![0u8; largo as usize]; // vec! crea una lista de `largo` bytes en cero
     archivo.read_exact(&mut json)?;
     // serde_json convierte el JSON al struct Encabezado. Si falta un campo o el texto no es JSON, da error
@@ -248,7 +248,7 @@ fn leer_encabezado(cuerpo: &Path) -> Result<PaqueteLeido, ErrorCanal> {
 
     // Lo que sigue después del JSON son los bloques cifrados
     let inicio_bloques = 4 + largo;
-    let tam_bloques = tam_total - inicio_bloques; // No puede ser negativo: ya se revisó que 4 + largo <= tam_total
+    let tam_bloques = tam_total - inicio_bloques; // No puede ser negativo: Ya se revisó que 4 + largo <= tam_total
     if tam_bloques < TAM_ETIQUETA as u64 {
         return Err(formato("no trae contenido cifrado")); // Hasta un mensaje vacío trae al menos una etiqueta de 16 bytes
     }
@@ -259,7 +259,7 @@ fn leer_encabezado(cuerpo: &Path) -> Result<PaqueteLeido, ErrorCanal> {
     Ok(PaqueteLeido { encabezado, inicio_bloques, tam_bloques })
 }
 
-/// Paso A: anti-repetición. Rechaza un id o un nonce ya recibidos y una fecha fuera de la ventana.
+/// Paso A: Anti-repetición. Rechaza un id o un nonce ya recibidos y una fecha fuera de la ventana.
 fn paso_a_anti_repeticion(encabezado: &Encabezado, vistos: &HashSet<String>, ahora: DateTime<Utc>) -> Result<(), ErrorCanal> {
     let paso = PASOS_RECEPTOR[0]; // "A Anti-repetición"
 
@@ -276,7 +276,7 @@ fn paso_a_anti_repeticion(encabezado: &Encabezado, vistos: &HashSet<String>, aho
         .map_err(|_| falla(paso, "la fecha del paquete no es válida"))?
         .with_timezone(&Utc);
 
-    // Restar dos fechas da cuánto tiempo hay entre ellas. abs() quita el signo: sirve igual
+    // Restar dos fechas da cuánto tiempo hay entre ellas. abs() quita el signo: Sirve igual
     // para un paquete viejo que para uno con fecha del futuro
     let diferencia = (ahora - fecha).num_seconds().abs();
     if diferencia > VENTANA_MINUTOS * 60 {
@@ -288,13 +288,13 @@ fn paso_a_anti_repeticion(encabezado: &Encabezado, vistos: &HashSet<String>, aho
     Ok(())
 }
 
-/// Paso B: la firma del encabezado debe ser de un emisor que este equipo ya aprobó.
+/// Paso B: La firma del encabezado debe ser de un emisor que este equipo ya aprobó.
 fn paso_b_firma(encabezado: &Encabezado, emisores: &HashMap<String, RsaPublicKey>) -> Result<(), ErrorCanal> {
     let paso = PASOS_RECEPTOR[1]; // "B Firma"
 
-    // La llave pública sale de la lista de aprobados, nunca del paquete: si el paquete trajera su
+    // La llave pública sale de la lista de aprobados, nunca del paquete: Si el paquete trajera su
     // propia llave, un atacante mandaría la suya y su firma siempre "cuadraría".
-    // get regresa Option; ok_or_else lo vuelve error si la huella no está en la lista
+    // get regresa Option, ok_or_else lo vuelve error si la huella no está en la lista
     let publica = emisores
         .get(&encabezado.huella_emisor)
         .ok_or_else(|| falla(paso, "el emisor no está aprobado en este equipo"))?;
@@ -310,7 +310,7 @@ fn paso_b_firma(encabezado: &Encabezado, emisores: &HashMap<String, RsaPublicKey
     Ok(())
 }
 
-/// Paso 9: comprueba el Blake2 de la contraseña cifrada.
+/// Paso 9: Comprueba el Blake2 de la contraseña cifrada.
 // Si coincide, regresa los bytes de la contraseña cifrada para que el paso 10 la abra
 fn paso_9_blake2(encabezado: &Encabezado) -> Result<Vec<u8>, ErrorCanal> {
     let paso = PASOS_RECEPTOR[2]; // "9 Blake2"
@@ -328,8 +328,8 @@ fn paso_9_blake2(encabezado: &Encabezado) -> Result<Vec<u8>, ErrorCanal> {
     Ok(password)
 }
 
-/// Paso 10: abre la contraseña cifrada con la llave privada de este equipo.
-// Regresa la llave de Camellia dentro de Zeroizing: al dejar de usarse, la memoria se llena de ceros
+/// Paso 10: Abre la contraseña cifrada con la llave privada de este equipo.
+// Regresa la llave de Camellia dentro de Zeroizing: Al dejar de usarse, la memoria se llena de ceros
 fn paso_10_extraccion(password: &[u8], privada: &RsaPrivateKey) -> Result<Zeroizing<[u8; 32]>, ErrorCanal> {
     let paso = PASOS_RECEPTOR[3]; // "10 Extracción"
 
@@ -358,12 +358,12 @@ fn paso_11_sha512(cuerpo: &Path, leido: &PaqueteLeido, avisar: &mut dyn FnMut(Av
     let nonce = STANDARD
         .decode(&leido.encabezado.nonce)
         .map_err(|_| falla(paso, "el nonce no es base64 válido: la comunicación fue alterada"))?;
-    // try_into convierte la lista a un arreglo de 7 bytes; falla si no mide exactamente 7
+    // try_into convierte la lista a un arreglo de 7 bytes, falla si no mide exactamente 7
     let prefijo: [u8; 7] = nonce
         .try_into()
         .map_err(|_| falla(paso, "el nonce no mide 7 bytes: la comunicación fue alterada"))?;
 
-    // chain pega dos lectores: primero los 7 bytes del prefijo y luego los bloques
+    // chain pega dos lectores: Primero los 7 bytes del prefijo y luego los bloques
     let prefijo_y_bloques = io::Cursor::new(prefijo).chain(lector_de_bloques(cuerpo, leido, avisar)?);
     let calculado = hashes::sha512_hex(prefijo_y_bloques)?;
     if !hashes::coincide(&leido.encabezado.sha512_cifrado, &calculado) {
@@ -372,7 +372,7 @@ fn paso_11_sha512(cuerpo: &Path, leido: &PaqueteLeido, avisar: &mut dyn FnMut(Av
     Ok(prefijo)
 }
 
-/// Paso 12: descifra los bloques con Camellia-GCM y borra el archivo cifrado.
+/// Paso 12: Descifra los bloques con Camellia-GCM y borra el archivo cifrado.
 // Escribe el contenido en `temporal` y regresa el nombre del archivo que venía adentro
 fn paso_12_descifrado(
     cuerpo: &Path,
@@ -400,7 +400,7 @@ fn paso_12_descifrado(
     // Si el contenido terminó antes de completar el nombre, el mensaje no tiene la forma que arma el emisor
     let nombre = separador.nombre.ok_or_else(|| falla(paso, "el mensaje descifrado no trae el nombre completo"))?;
 
-    // Ya descifrado, el archivo cifrado sobra: se borra aquí, como pide el punto 12
+    // Ya descifrado, el archivo cifrado sobra: Se borra aquí, como pide el punto 12
     fs::remove_file(cuerpo).map_err(|e| falla(paso, &format!("no se pudo borrar el archivo cifrado: {e}")))?;
 
     // from_utf8_lossy cambia los bytes que no son texto válido por �, en vez de fallar
@@ -423,11 +423,11 @@ fn paso_13_sha384(temporal: &Path, encabezado: &Encabezado, avisar: &mut dyn FnM
 /// Mueve el contenido ya validado a la carpeta de recibidos, sin sobrescribir nada.
 // Regresa la ruta final
 fn guardar(temporal: &Path, nombre: &str, encabezado: &Encabezado, ahora: DateTime<Utc>, dir: &Path) -> Result<PathBuf, ErrorCanal> {
-    // Un mensaje de texto no trae nombre: se le pone uno con el id y la hora, para que dos no choquen
+    // Un mensaje de texto no trae nombre: Se le pone uno con el id y la hora, para que dos no choquen
     let nombre = if nombre.is_empty() {
         format!("mensaje-{}-{}.txt", id_corto(&encabezado.id), ahora.format("%Y%m%d-%H%M%S"))
     } else {
-        nombre_seguro(nombre) // El nombre lo escribió el emisor: se limpia antes de usarlo
+        nombre_seguro(nombre) // El nombre lo escribió el emisor: Se limpia antes de usarlo
     };
 
     // Se separa en raíz y extensión para poder insertar " (1)", " (2)"… antes de la extensión
@@ -439,14 +439,14 @@ fn guardar(temporal: &Path, nombre: &str, encabezado: &Encabezado, ahora: DateTi
     for n in 0..10_000 {
         let candidato = if n == 0 { nombre.clone() } else { format!("{raiz} ({n}){extension}") };
         let ruta = dir.join(&candidato);
-        // create_new falla si el archivo ya existe. Así se "aparta" el nombre: si dos recepciones
+        // create_new falla si el archivo ya existe. Así se "aparta" el nombre: Si dos recepciones
         // eligen el mismo al mismo tiempo, solo una gana y la otra prueba con el siguiente número
         match OpenOptions::new().write(true).create_new(true).open(&ruta) {
             Ok(_) => {
                 fs::rename(temporal, &ruta)?; // Reemplaza el archivo vacío que se acaba de apartar
                 return Ok(ruta);
             }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue, // Ese nombre ya está: el siguiente
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue, // Ese nombre ya está: El siguiente
             Err(e) => return Err(e.into()), // into convierte el io::Error en ErrorCanal::Io
         }
     }
@@ -454,7 +454,7 @@ fn guardar(temporal: &Path, nombre: &str, encabezado: &Encabezado, ahora: DateTi
 }
 
 /// Los primeros 8 caracteres del id del paquete, solo letras y números.
-// El id viene del emisor: aunque se espera un UUID, se filtra antes de meterlo en un nombre de archivo
+// El id viene del emisor: Aunque se espera un UUID, se filtra antes de meterlo en un nombre de archivo
 fn id_corto(id: &str) -> String {
     let corto: String = id.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
     if corto.is_empty() { "sinid".to_string() } else { corto }
@@ -476,7 +476,7 @@ pub fn nombre_seguro(nombre: &str) -> String {
     let limpio = quitar_orillas(&recortado);
 
     if limpio.is_empty() {
-        return NOMBRE_RESPALDO.to_string(); // No quedó nada útil: se usa el nombre de respaldo
+        return NOMBRE_RESPALDO.to_string(); // No quedó nada útil: Se usa el nombre de respaldo
     }
 
     // Para revisar si es reservado solo cuenta lo de antes del primer punto: "con.tar.gz" se revisa como "CON"
@@ -502,7 +502,7 @@ fn recortar(nombre: &str, maximo: usize) -> String {
     // rposition busca el último punto. Si la extensión mide 10 o menos, se conserva, si no, se trata como parte del nombre
     let extension: Vec<char> = match caracteres.iter().rposition(|c| *c == '.') {
         Some(punto) if caracteres.len() - punto <= 11 => caracteres[punto..].to_vec(), // 11 = el punto más 10 letras
-        _ => Vec::new(), // Sin extensión útil: se recorta todo parejo
+        _ => Vec::new(), // Sin extensión útil: Se recorta todo parejo
     };
 
     let espacio = maximo - extension.len(); // Lo que le queda a la parte de antes de la extensión
@@ -510,7 +510,7 @@ fn recortar(nombre: &str, maximo: usize) -> String {
     raiz[..espacio.min(raiz.len())].iter().chain(extension.iter()).collect() // Raíz recortada seguida de la extensión
 }
 
-// Atajo para el error de una validación: en qué paso falló y por qué
+// Atajo para el error de una validación: En qué paso falló y por qué
 fn falla(paso: &str, motivo: &str) -> ErrorCanal {
     ErrorCanal::Validacion { paso: paso.to_string(), motivo: motivo.to_string() }
 }
@@ -537,7 +537,7 @@ fn lector_de_bloques<'a>(
     avisar: &'a mut dyn FnMut(Avance),
 ) -> Result<impl Read + 'a, ErrorCanal> {
     let mut archivo = File::open(cuerpo)?;
-    archivo.seek(SeekFrom::Start(leido.inicio_bloques))?; // Salta el largo y el JSON: se para donde empiezan los bloques
+    archivo.seek(SeekFrom::Start(leido.inicio_bloques))?; // Salta el largo y el JSON: Se para donde empiezan los bloques
     let bloques = BufReader::new(archivo).take(leido.tam_bloques); // take deja leer solo esa cantidad de bytes
     Ok(ConAvance { interno: bloques, hechos: 0, total: leido.tam_bloques, avisado: 0, avisar })
 }
@@ -552,7 +552,7 @@ struct ConAvance<'a, R> {
     avisar: &'a mut dyn FnMut(Avance), // A quién avisar
 }
 
-// ConAvance cumple el trait Read: cuando le piden bytes, se los pide al interno y cuenta cuántos fueron
+// ConAvance cumple el trait Read: Cuando le piden bytes, se los pide al interno y cuenta cuántos fueron
 impl<R: Read> Read for ConAvance<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.interno.read(buf)?;
@@ -575,7 +575,7 @@ struct SeparadorNombre<W: Write> {
     nombre: Option<Vec<u8>>, // None hasta tener el nombre completo
 }
 
-// SeparadorNombre cumple el trait Write: descifrar le va pasando el texto claro por pedazos
+// SeparadorNombre cumple el trait Write: `descifrar` le va pasando el texto claro por pedazos
 impl<W: Write> Write for SeparadorNombre<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let mut resto = buf; // Lo que falta por acomodar de este pedazo
@@ -596,7 +596,7 @@ impl<W: Write> Write for SeparadorNombre<W> {
                 let c = &self.cabecera;
                 let n = u32::from_be_bytes([c[0], c[1], c[2], c[3]]) as usize;
                 if n > MAX_NOMBRE_BYTES {
-                    // io::Error porque es lo que devuelve un Write; paso_12 lo convierte en su propio error
+                    // io::Error porque es lo que devuelve un Write, paso_12 lo convierte en su propio error
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "el nombre del archivo es demasiado largo"));
                 }
                 self.largo_nombre = Some(n);

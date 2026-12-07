@@ -5,12 +5,16 @@
 //! librería (`tsubakidrop::...`) desde otro hilo y muestra lo que le avisan.
 //! Así la ventana nunca se congela aunque se esté cifrando un archivo de 2 GB.
 
+pub mod bitacora; // Pantalla Bitácora
+pub mod camelia; // La flor de la pantalla Recibir y el escudo del modo defensa
 pub mod cercanos; // Equipos que se anuncian en la red
 pub mod enviar; // Pantalla Enviar
 pub mod envio; // Envío en curso: cifra en otro hilo
 pub mod identidad; // Carga de las llaves RSA en otro hilo
 pub mod llaves; // Pantalla Llaves
 pub mod piezas; // Encabezado, tarjetas y rótulos compartidos
+pub mod recibir; // Pantalla Recibir
+pub mod receptor; // Hilo del receptor: procesa los envíos lejos de la ventana
 pub mod tema; // Colores y fuentes
 
 use eframe::egui::{self, Frame, Margin, RichText, Sense};
@@ -52,6 +56,8 @@ pub struct App {
     llaves: llaves::PantallaLlaves, // Lo que recuerda la pantalla Llaves
     cercanos: cercanos::Cercanos,   // Equipos que se anuncian en la red (escuchados en otro hilo)
     enviar: enviar::PantallaEnviar, // Lo que recuerda la pantalla Enviar
+    recibir: recibir::PantallaRecibir, // Lo que recuerda la pantalla Recibir (y su hilo)
+    bitacora: bitacora::PantallaBitacora, // El filtro de la pantalla Bitácora
 }
 
 impl App {
@@ -73,6 +79,8 @@ impl App {
             // Escucha los anuncios en el puerto UDP del contrato (7879)
             cercanos: cercanos::Cercanos::iniciar(tsubakidrop::red::PUERTO_DESCUBRIMIENTO),
             enviar: Default::default(),
+            recibir: Default::default(), // El hilo arranca cuando estén las llaves
+            bitacora: Default::default(), // Empieza mostrando todo
         }
     }
 
@@ -125,20 +133,13 @@ fn nombre_equipo() -> String {
         .unwrap_or_else(|_| "sin nombre".into()) // Si las dos fallan, un texto fijo
 }
 
-/// Mientras la pantalla de una sección no exista, se ve este aviso.
-fn pendiente(ui: &mut egui::Ui, seccion: Seccion, quien: &str) {
-    piezas::encabezado(ui, seccion.titulo(), "Esta pantalla todavía no está lista.");
-    piezas::tarjeta(ui, |ui| {
-        ui.label(RichText::new(format!("La arma {quien}.")).color(tema::TEXTO_MEDIO));
-    });
-}
-
 // `impl eframe::App for App` = "App cumple con lo que eframe pide de una aplicación".
 // eframe llama `ui` en cada cuadro que dibuja.
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.identidad.revisar(); // ¿Ya terminó de cargar las llaves?
         self.cercanos.revisar(Instant::now()); // Recoge anuncios nuevos y quita a los que se fueron
+        self.recibir.revisar(ui.ctx(), &self.identidad.estado, &self.equipo); // Arranca el receptor y suelta sus avisos
         // Los anuncios llegan por la red sin que nadie mueva el mouse, y egui solo redibuja
         // cuando pasa algo. Mientras se ve Enviar, pedimos un redibujo cada medio segundo
         if self.seccion == Seccion::Enviar {
@@ -158,9 +159,9 @@ impl eframe::App for App {
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.seccion {
                     Seccion::Enviar => enviar::mostrar(ui, &mut self.enviar, &self.cercanos, &self.identidad.estado),
-                    Seccion::Recibir => pendiente(ui, Seccion::Recibir, "el encargado de receptor"),
+                    Seccion::Recibir => recibir::mostrar(ui, &mut self.recibir, &self.equipo, &self.identidad.estado),
                     Seccion::Llaves => llaves::mostrar(ui, &self.identidad.estado, &mut self.llaves),
-                    Seccion::Bitacora => pendiente(ui, Seccion::Bitacora, "el encargado de receptor"),
+                    Seccion::Bitacora => bitacora::mostrar(ui, &mut self.bitacora, &self.recibir.bitacora),
                 });
             });
     }

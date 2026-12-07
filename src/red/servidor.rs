@@ -18,7 +18,7 @@ const MAX_REGISTRO: usize = 16 * 1024; // 16 KiB: una llave RSA de 3072 bits en 
 
 // Lo más grande que puede medir un POST /mensaje completo: el contenido máximo, más el largo (4 bytes),
 // el encabezado, la etiqueta de 16 bytes de cada bloque y un margen de 64 KiB para el nombre del archivo
-const MAX_PAQUETE: u64 = MAX_CONTENIDO
+pub const MAX_PAQUETE: u64 = MAX_CONTENIDO
     + 4
     + MAX_ENCABEZADO as u64
     + (MAX_CONTENIDO / TAM_BLOQUE as u64 + 1) * TAM_ETIQUETA as u64

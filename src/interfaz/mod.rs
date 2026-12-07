@@ -5,6 +5,7 @@
 //! librería (`tsubakidrop::...`) desde otro hilo y muestra lo que le avisan.
 //! Así la ventana nunca se congela aunque se esté cifrando un archivo de 2 GB.
 
+pub mod bitacora; // Pantalla Bitácora
 pub mod camelia; // La flor de la pantalla Recibir y el escudo del modo defensa
 pub mod cercanos; // Equipos que se anuncian en la red
 pub mod enviar; // Pantalla Enviar
@@ -56,6 +57,7 @@ pub struct App {
     cercanos: cercanos::Cercanos,   // Equipos que se anuncian en la red (escuchados en otro hilo)
     enviar: enviar::PantallaEnviar, // Lo que recuerda la pantalla Enviar
     recibir: recibir::PantallaRecibir, // Lo que recuerda la pantalla Recibir (y su hilo)
+    bitacora: bitacora::PantallaBitacora, // El filtro de la pantalla Bitácora
 }
 
 impl App {
@@ -78,6 +80,7 @@ impl App {
             cercanos: cercanos::Cercanos::iniciar(tsubakidrop::red::PUERTO_DESCUBRIMIENTO),
             enviar: Default::default(),
             recibir: Default::default(), // El hilo arranca cuando estén las llaves
+            bitacora: Default::default(), // Empieza mostrando todo
         }
     }
 
@@ -130,14 +133,6 @@ fn nombre_equipo() -> String {
         .unwrap_or_else(|_| "sin nombre".into()) // Si las dos fallan, un texto fijo
 }
 
-/// Mientras la pantalla de una sección no exista, se ve este aviso.
-fn pendiente(ui: &mut egui::Ui, seccion: Seccion, quien: &str) {
-    piezas::encabezado(ui, seccion.titulo(), "Esta pantalla todavía no está lista.");
-    piezas::tarjeta(ui, |ui| {
-        ui.label(RichText::new(format!("La arma {quien}.")).color(tema::TEXTO_MEDIO));
-    });
-}
-
 // `impl eframe::App for App` = "App cumple con lo que eframe pide de una aplicación".
 // eframe llama `ui` en cada cuadro que dibuja.
 impl eframe::App for App {
@@ -166,7 +161,7 @@ impl eframe::App for App {
                     Seccion::Enviar => enviar::mostrar(ui, &mut self.enviar, &self.cercanos, &self.identidad.estado),
                     Seccion::Recibir => recibir::mostrar(ui, &mut self.recibir, &self.equipo, &self.identidad.estado),
                     Seccion::Llaves => llaves::mostrar(ui, &self.identidad.estado, &mut self.llaves),
-                    Seccion::Bitacora => pendiente(ui, Seccion::Bitacora, "el encargado de receptor"),
+                    Seccion::Bitacora => bitacora::mostrar(ui, &mut self.bitacora, &self.recibir.bitacora),
                 });
             });
     }

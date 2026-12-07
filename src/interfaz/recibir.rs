@@ -4,6 +4,7 @@
 //! Los avisos del hilo se guardan en una cola y se sueltan con pausa: `procesar` termina en
 //! menos de un segundo y, sin la pausa, no se alcanzaría a ver cada pétalo.
 
+use super::bitacora::Linea; // Una fila de la bitácora
 use super::camelia::{self, Camelia, Petalo}; // La flor y sus estados
 use super::enviar::tamano_legible; // "18.4 MB", la misma función que usa Enviar
 use super::identidad::EstadoIdentidad; // Las llaves que carga la pantalla Llaves
@@ -83,6 +84,7 @@ pub struct PantallaRecibir {
     error: Option<String>, // Un error fuera de las validaciones (disco, la demo)
     servidor: Option<String>, // Dónde escucha el servidor; None si está apagado
     equipo: String, // Nombre con el que este equipo se anuncia en la red
+    pub bitacora: Vec<Linea>, // Cada paso de cada envío; la lee la pantalla Bitácora
 }
 
 // Default a mano: Camelia no tiene Default, se crea con nueva()
@@ -103,6 +105,7 @@ impl Default for PantallaRecibir {
             error: None,
             servidor: None,
             equipo: String::new(),
+            bitacora: Vec::new(),
         }
     }
 }
@@ -122,7 +125,13 @@ impl PantallaRecibir {
             }
         }
         if let Some(r) = &self.receptor {
-            self.cola.extend(r.avisos()); // Lo nuevo se forma al final de la cola
+            for aviso in r.avisos() {
+                // La bitácora anota cada paso con la hora en que llegó, no con la de la pausa de la pantalla
+                if let Aviso::Avance(Avance::Paso(evento)) = &aviso {
+                    self.bitacora.push(Linea::del_receptor(evento));
+                }
+                self.cola.push_back(aviso); // Lo nuevo se forma al final de la cola
+            }
         }
 
         let ahora = ctx.input(|i| i.time); // Segundos desde que se abrió la app

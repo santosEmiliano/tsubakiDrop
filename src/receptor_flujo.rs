@@ -58,11 +58,17 @@ pub fn procesar(cuerpo: &Path, ctx: &mut ContextoReceptor, ahora: DateTime<Utc>,
     let _ = fs::remove_file(cuerpo);
     let _ = fs::remove_file(&temporal);
 
+    // El nonce de un paquete que pasó todo; se anota como visto hasta que el acuse quede firmado
+    let mut nonce_aprobado = None;
+
     let mut salida = match resultado {
-        Ok(ruta) => Resultado {
-            acuse: Acuse { id, sha512_paquete, ok: true, paso_fallido: None, eventos, firma: String::new() }, // La firma se llena abajo
-            ruta_guardada: Some(ruta),
-        },
+        Ok((ruta, nonce)) => {
+            nonce_aprobado = Some(nonce);
+            Resultado {
+                acuse: Acuse { id, sha512_paquete, ok: true, paso_fallido: None, eventos, firma: String::new() }, // La firma se llena abajo
+                ruta_guardada: Some(ruta),
+            }
+        }
         Err(e) => {
             // Una validación ya dice en qué paso falló; cualquier otro error se atribuye al paso en curso
             let (paso, detalle) = match e {
@@ -87,22 +93,33 @@ pub fn procesar(cuerpo: &Path, ctx: &mut ContextoReceptor, ahora: DateTime<Utc>,
         }
         return Err(e); // Quien atienda la conexión decide qué responder
     }
+
+    // Solo lo que pasó todas las validaciones Y quedó con su acuse firmado se anota como visto.
+    // Si se anotara antes, un envío que se borró porque no se pudo firmar haría que el reintento
+    // legítimo se rechazara como repetido. Se anota aunque el modo esté apagado, para que una
+    // repetición se detecte si después lo encienden
+    if let Some(nonce) = nonce_aprobado {
+        ctx.vistos.insert(clave_id(&salida.acuse.id));
+        ctx.vistos.insert(clave_nonce(&nonce));
+    }
     Ok(salida)
 }
 
-/// Los pasos en orden. Regresa la ruta donde quedó guardado el mensaje.
-// clippy pide no pasar más de 7 parámetros; aquí son 8 porque procesar necesita recuperar id, eventos y paso
+/// Los pasos en orden. Regresa la ruta donde quedó guardado el mensaje y el nonce del paquete,
+/// para que procesar lo anote como visto después de firmar el acuse.
+// clippy pide no pasar más de 7 parámetros; aquí son 8 porque procesar necesita recuperar id, eventos y paso.
+// ctx va sin mut: validar solo lee el contexto; quien anota lo visto es procesar
 #[allow(clippy::too_many_arguments)]
 fn validar(
     cuerpo: &Path,
-    ctx: &mut ContextoReceptor,
+    ctx: &ContextoReceptor,
     ahora: DateTime<Utc>,
     temporal: &Path,
     eventos: &mut Vec<Evento>,
     id: &mut String,
     paso: &mut &'static str, // Una referencia modificable a un texto fijo del programa
     avisar: &mut dyn FnMut(Avance),
-) -> Result<PathBuf, ErrorCanal> {
+) -> Result<(PathBuf, String), ErrorCanal> {
     // Anota un paso que salió bien: va al acuse y a la interfaz
     let mut listo = |paso: &str, detalle: &str, avisar: &mut dyn FnMut(Avance)| {
         let evento = Evento::ok(paso, detalle);
@@ -156,13 +173,9 @@ fn validar(
     let ruta = guardar(temporal, &nombre, &leido.encabezado, ahora, &ctx.dir_recibidos)?;
     listo(paso, "Sistema listo", avisar);
 
-    // Solo lo que pasó todas las validaciones se anota como visto. Si se anotara antes, un paquete que
-    // falla en el 13 haría que el reenvío legítimo se rechazara como repetido. Se anota aunque el modo
-    // esté apagado, para que una repetición se detecte si después lo encienden
-    ctx.vistos.insert(clave_id(&leido.encabezado.id));
-    ctx.vistos.insert(clave_nonce(&leido.encabezado.nonce));
-
-    Ok(ruta)
+    // El nonce sale de aquí porque procesar no lee el encabezado. leido deja de existir al salir de
+    // esta función, así que se entrega el texto y no un préstamo
+    Ok((ruta, leido.encabezado.nonce))
 }
 
 /// Paso A: anti-repetición. Rechaza un id o un nonce ya recibidos y una fecha fuera de la ventana.
@@ -1554,5 +1567,23 @@ mod pruebas { // Solo se compila al correr los tests
         assert!(resultado.is_err());
         assert!(!ruta.exists(), "el paquete debió borrarse");
         assert!(archivos_en(&ctx.dir_recibidos).is_empty());
+        assert!(ctx.vistos.is_empty(), "un envío sin acuse firmado no se anota como visto");
+    }
+
+    #[test]
+    // Lo visto se anota en procesar, después de firmar: un paquete correcto queda anotado,
+    // y su acuse ya va firmado en el momento en que se anota
+    fn lo_visto_se_anota_despues_de_firmar() {
+        let mut ctx = contexto();
+        let ruta = paquete_para_receptor();
+        let encabezado = leer_encabezado(&ruta).unwrap().encabezado;
+
+        let (resultado, _) = procesar_con_avisos(&ruta, &mut ctx);
+
+        acuse::verificar(&resultado.acuse, &llaves().1.publica).expect("el acuse debió ir firmado");
+        assert_eq!(ctx.vistos.len(), 2); // El id y el nonce, nada más
+        assert!(ctx.vistos.contains(&clave_id(&encabezado.id)));
+        assert!(ctx.vistos.contains(&clave_nonce(&encabezado.nonce)));
+        let _ = fs::remove_dir_all(&ctx.dir_recibidos);
     }
 }

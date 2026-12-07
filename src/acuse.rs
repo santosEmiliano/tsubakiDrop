@@ -4,7 +4,9 @@
 //! Respuesta firmada del receptor.
 
 use crate::codificacion::lp; // La función lp
+use crate::cripto::rsa_llaves; // firmar_pss y verificar_pss
 use crate::error::ErrorCanal; // Nuestro tipo de error
+use base64::{engine::general_purpose::STANDARD, Engine}; // Base64 estándar, como el resto del proyecto
 use crate::evento::Evento; // Los pasos que se reportan
 use rsa::{RsaPrivateKey, RsaPublicKey}; // Tipos de las llaves RSA
 use serde::{Deserialize, Serialize};
@@ -45,13 +47,61 @@ impl Acuse {
 }
 
 /// Receptor: llena `acuse.firma`.
-// Pendiente. &mut: recibe el acuse prestado y puede modificarlo. Ok(()) sería "salió bien, sin valor"
+// &mut: recibe el acuse prestado y puede modificarlo. Ok(()) es "salió bien, sin valor"
 pub fn firmar(acuse: &mut Acuse, privada: &RsaPrivateKey) -> Result<(), ErrorCanal> {
-    todo!("issue #8")
+    let firma = rsa_llaves::firmar_pss(privada, &acuse.bytes_para_firmar())?; // Firma con PSS los campos unidos con lp; ? devuelve el error si falla
+    acuse.firma = STANDARD.encode(firma); // Guarda la firma en base64, como la del paquete
+    Ok(()) // Todo salió bien
 }
 
 /// Emisor: comprueba que el acuse venga del receptor.
 // Pendiente. Comprobará la firma con la llave pública del receptor
 pub fn verificar(acuse: &Acuse, publica: &RsaPublicKey) -> Result<(), ErrorCanal> {
     todo!("issue #8")
+}
+
+#[cfg(test)] // Solo se compila al correr las pruebas
+mod pruebas {
+    use super::*; // Trae todo lo de este archivo
+    use crate::cripto::rsa_llaves::Identidad; // Par de llaves del receptor
+    use std::sync::OnceLock; // Valor que se calcula una sola vez y se comparte entre pruebas
+
+    // Generar una llave de 3072 bits tarda, así que todas las pruebas comparten la misma
+    fn receptor() -> &'static Identidad {
+        static LLAVES: OnceLock<Identidad> = OnceLock::new();
+        LLAVES.get_or_init(|| {
+            let dir = std::env::temp_dir().join(format!("tsubakidrop-acuse-{}", uuid::Uuid::new_v4())); // Carpeta nueva para no chocar
+            Identidad::cargar_o_generar(&dir).expect("no se pudieron generar las llaves de prueba")
+        })
+    }
+
+    // Un acuse de fallo con dos eventos, sin firma
+    fn acuse_de_prueba() -> Acuse {
+        Acuse {
+            id: "abc123".into(),
+            sha512_paquete: "ff".repeat(64), // 128 caracteres, como un SHA-512 en hex
+            ok: false,
+            paso_fallido: Some("9 Blake2".into()),
+            eventos: vec![Evento::ok("B Firma", "coincide"), Evento { paso: "9 Blake2".into(), ok: false, detalle: "no coincide".into() }],
+            firma: String::new(),
+        }
+    }
+
+    #[test]
+    // La firma queda en base64 y se comprueba con la pública del receptor sobre los mismos bytes
+    fn la_firma_se_comprueba_con_la_publica() {
+        let mut acuse = acuse_de_prueba();
+        firmar(&mut acuse, &receptor().privada).unwrap();
+        let firma = STANDARD.decode(&acuse.firma).expect("la firma debe ser base64"); // Regresa la firma a bytes
+        rsa_llaves::verificar_pss(&receptor().publica, &acuse.bytes_para_firmar(), &firma).unwrap();
+    }
+
+    #[test]
+    // Firmar solo llena la firma: los demás campos quedan igual
+    fn firmar_no_cambia_lo_demas() {
+        let mut acuse = acuse_de_prueba();
+        firmar(&mut acuse, &receptor().privada).unwrap();
+        assert!(!acuse.firma.is_empty());
+        assert_eq!(Acuse { firma: String::new(), ..acuse }, acuse_de_prueba()); // ..acuse copia el resto de los campos
+    }
 }

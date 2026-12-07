@@ -61,6 +61,23 @@ pub fn boton_contorno(ui: &mut egui::Ui, texto: &str) -> egui::Response {
     .on_hover_cursor(egui::CursorIcon::PointingHand) // Manita al pasar el mouse
 }
 
+/// Botón principal: relleno rojo y texto crema ("Cifrar y enviar"). Va uno por pantalla.
+/// Si `activo` es false se ve apagado y no responde al clic.
+pub fn boton_principal(ui: &mut egui::Ui, texto: &str, activo: bool) -> egui::Response {
+    let boton = egui::Button::new(tema::fuerte(texto, 15.0).color(tema::TEXTO))
+        .fill(tema::ROJO)
+        .stroke(Stroke::NONE) // Sin orilla: el relleno basta
+        .corner_radius(CornerRadius::same(255))
+        .min_size(egui::vec2(180.0, 40.0)); // Más grande que los secundarios
+    // `add_enabled` dibuja el botón apagado (más tenue y sin clic) cuando `activo` es false
+    let resp = ui.add_enabled(activo, boton);
+    if activo {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
 /// Iconito de camelia: cinco pétalos rojos alrededor de un centro dorado.
 /// `radio` es el tamaño total de la flor, en puntos.
 pub fn flor(ui: &mut egui::Ui, radio: f32) {

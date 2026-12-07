@@ -5,6 +5,7 @@
 //! librería (`tsubakidrop::...`) desde otro hilo y muestra lo que le avisan.
 //! Así la ventana nunca se congela aunque se esté cifrando un archivo de 2 GB.
 
+pub mod camelia; // La flor de la pantalla Recibir y el escudo del modo defensa
 pub mod piezas; // Encabezado, tarjetas y rótulos compartidos
 pub mod receptor; // Hilo del receptor: procesa los envíos lejos de la ventana
 pub mod tema; // Colores y fuentes

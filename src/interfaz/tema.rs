@@ -115,6 +115,11 @@ pub fn fuerte(texto: impl Into<String>, tam: f32) -> RichText {
     RichText::new(texto).family(FontFamily::Name(FAMILIA_FUERTE.into())).size(tam)
 }
 
+/// Texto de ancho fijo (huellas, direcciones IP).
+pub fn mono(texto: impl Into<String>, tam: f32) -> RichText {
+    RichText::new(texto).family(FontFamily::Monospace).size(tam)
+}
+
 /// Instala las fuentes y el estilo oscuro en la ventana. Se llama una sola vez al arrancar.
 pub fn aplicar(ctx: &egui::Context) {
     ctx.set_fonts(fuentes()); // Le pasamos la lista de fuentes que armamos arriba

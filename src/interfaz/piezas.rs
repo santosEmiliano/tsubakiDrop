@@ -86,6 +86,23 @@ pub fn flor(ui: &mut egui::Ui, radio: f32) {
     pintar_flor(ui.painter(), rect.center(), radio);
 }
 
+/// Flor grande de la pantalla Enviando: los pétalos se van pintando de rojo según
+/// `avance` (de 0 a 1); los que faltan se ven apagados.
+pub fn flor_avance(ui: &mut egui::Ui, radio: f32, avance: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(radio * 2.0, radio * 2.0), egui::Sense::hover());
+    let pintor = ui.painter();
+    let centro = rect.center();
+    // Cuántos pétalos completos (5 en total). `floor` redondea hacia abajo
+    let llenos = (avance.clamp(0.0, 1.0) * 5.0).floor() as usize;
+    for i in 0..5 {
+        let angulo = i as f32 * std::f32::consts::TAU / 5.0 - std::f32::consts::FRAC_PI_2;
+        let p = centro + egui::vec2(angulo.cos(), angulo.sin()) * radio * 0.58;
+        let color = if i < llenos { tema::ROJO } else { tema::BORDE };
+        pintor.circle_filled(p, radio * 0.42, color);
+    }
+    pintor.circle_filled(centro, radio * 0.22, tema::DORADO_CLARO);
+}
+
 /// Pinta la flor en un punto exacto, sin reservar espacio en la fila (la usa el radar,
 /// que acomoda las flores a mano).
 pub fn pintar_flor(pintor: &egui::Painter, centro: egui::Pos2, radio: f32) {

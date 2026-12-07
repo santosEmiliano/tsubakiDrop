@@ -7,6 +7,7 @@
 
 pub mod cercanos; // Equipos que se anuncian en la red
 pub mod enviar; // Pantalla Enviar
+pub mod envio; // Envío en curso: cifra en otro hilo
 pub mod identidad; // Carga de las llaves RSA en otro hilo
 pub mod llaves; // Pantalla Llaves
 pub mod piezas; // Encabezado, tarjetas y rótulos compartidos
@@ -156,7 +157,7 @@ impl eframe::App for App {
             .frame(Frame::new().fill(tema::FONDO).inner_margin(Margin { left: 40, right: 40, top: 14, bottom: 24 }))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.seccion {
-                    Seccion::Enviar => enviar::mostrar(ui, &mut self.enviar, &self.cercanos),
+                    Seccion::Enviar => enviar::mostrar(ui, &mut self.enviar, &self.cercanos, &self.identidad.estado),
                     Seccion::Recibir => pendiente(ui, Seccion::Recibir, "el encargado de receptor"),
                     Seccion::Llaves => llaves::mostrar(ui, &self.identidad.estado, &mut self.llaves),
                     Seccion::Bitacora => pendiente(ui, Seccion::Bitacora, "el encargado de receptor"),

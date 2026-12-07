@@ -18,9 +18,8 @@ pub const DIR_LLAVES: &str = "llaves";
 pub enum EstadoIdentidad {
     /// El hilo sigue leyendo o generando la llave.
     Cargando,
-    /// Ya hay llaves. Van en `Arc` para que Enviar también pueda usarlas sin copiarlas.
-    // Llaves solo lee la huella; `identidad` la usará Enviar para firmar los paquetes
-    #[allow(dead_code)]
+    /// Ya hay llaves. Van en `Arc` para que Enviar también pueda usarlas sin copiarlas
+    /// (Llaves solo lee la huella; Enviar usa `identidad` para firmar los paquetes).
     Lista { identidad: Arc<Identidad>, huella: String },
     /// No se pudo (por ejemplo, la llave guardada está dañada). Lleva el mensaje.
     Error(String),

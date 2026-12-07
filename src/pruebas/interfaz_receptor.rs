@@ -224,3 +224,21 @@ fn el_servidor_recibe_un_envio_por_la_red() {
     let _ = fs::remove_dir_all(&datos);
     let _ = fs::remove_dir_all(&recibidos);
 }
+
+#[test]
+// Apagar y volver a encender en 0.0.0.0, como lo hace el botón de la pantalla, no deja el puerto ocupado
+fn apagar_y_encender_libera_el_puerto() {
+    // Un puerto libre: se le pide uno al sistema y se suelta
+    let puerto = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let direccion = format!("0.0.0.0:{puerto}");
+    let receptor = Receptor::iniciar(identidad_receptor(), carpeta(), carpeta(), egui::Context::default());
+    let mut avisos = Vec::new();
+    for vuelta in 1..=2 {
+        receptor.ordenar(Orden::Encender { direccion: direccion.clone(), anuncio: None });
+        assert!(esperar(&receptor, &mut avisos, |a| matches!(a, Aviso::Servidor(_))), "vuelta {vuelta}: no contestó");
+        let errores: Vec<String> = avisos.iter().filter_map(|a| if let Aviso::Error(e) = a { Some(e.clone()) } else { None }).collect();
+        assert!(errores.is_empty(), "vuelta {vuelta}: {errores:?}");
+        receptor.ordenar(Orden::Apagar);
+        assert!(esperar(&receptor, &mut avisos, |a| matches!(a, Aviso::Servidor(None))), "vuelta {vuelta}: no se apagó");
+    }
+}

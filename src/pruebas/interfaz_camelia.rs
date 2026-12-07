@@ -102,3 +102,36 @@ fn dibujar_no_truena() {
     cuadro.textures_delta.clear();
     assert!(moviendo, "recién cambiada, la flor debe estar animándose");
 }
+
+#[test]
+// La flor despierta poco a poco al encender el servidor y se duerme al apagarlo
+fn la_flor_despierta_y_se_duerme() {
+    assert_eq!(vida(true, 0.0), 0.0); // Recién encendido: Todavía dormida
+    assert!(vida(true, 0.4) > 0.3 && vida(true, 0.4) < 1.0); // A medio despertar
+    assert_eq!(vida(true, 5.0), 1.0); // Despierta
+    assert_eq!(vida(false, 0.0), 1.0); // Recién apagado: Todavía despierta
+    assert_eq!(vida(false, 5.0), 0.0); // Dormida
+}
+
+#[test]
+// Dibujar con el servidor encendido, a media animación, tampoco truena
+fn dibujar_despierta_no_truena() {
+    let ctx = egui::Context::default();
+    let mut camelia = Camelia::nueva();
+    camelia.senal(true, 0.0);
+    let mut cuadro = ctx.run_ui(egui::RawInput { time: Some(0.5), ..Default::default() }, |ui| {
+        assert!(camelia.dibujar(ui, 300.0), "a media animación algo se debe estar moviendo");
+    });
+    cuadro.textures_delta.clear(); // Sin ventana nadie sube las texturas: Se descartan a mano
+}
+
+#[test]
+// Avisar dos veces que el servidor está encendido no reinicia la animación de los rayos
+fn repetir_la_senal_no_reinicia_los_rayos() {
+    let mut camelia = Camelia::nueva();
+    camelia.senal(true, 5.0);
+    camelia.senal(true, 9.0);
+    assert_eq!(camelia.senal, (true, 5.0));
+    camelia.senal(false, 12.0);
+    assert_eq!(camelia.senal, (false, 12.0));
+}

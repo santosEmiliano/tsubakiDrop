@@ -163,3 +163,64 @@ fn rechazar_registro_y_rechazar_envio() {
     let _ = fs::remove_dir_all(&datos);
     let _ = fs::remove_dir_all(&recibidos);
 }
+
+#[test]
+// Un envío por la red, por HTTP de verdad: registro, «¿Aceptar envío?», validaciones y acuse firmado.
+// Después, un envío que la persona rechaza da 403 y la ventana no lo ve como error
+fn el_servidor_recibe_un_envio_por_la_red() {
+    let datos = carpeta();
+    let recibidos = carpeta();
+    let receptor = Receptor::iniciar(identidad_receptor(), datos.clone(), recibidos.clone(), egui::Context::default());
+    let mut avisos = Vec::new();
+
+    // Puerto 0: el sistema elige uno libre. Sin nombre, la prueba no se anuncia en la red
+    receptor.ordenar(Orden::Encender { direccion: "127.0.0.1:0".into(), anuncio: None });
+    assert!(esperar(&receptor, &mut avisos, |a| matches!(a, Aviso::Servidor(Some(_)))), "no se encendió");
+    let Some(Aviso::Servidor(Some(direccion))) = avisos.pop() else { panic!("el último aviso no es Servidor") };
+    let base = format!("http://{direccion}");
+
+    // El emisor de la demo pide registrarse con su llave pública
+    let (llaves_receptor, emisor) = llaves();
+    let pem = rsa_llaves::publica_a_pem(&emisor.publica).unwrap();
+    let cuerpo = serde_json::json!({ "pem": pem }).to_string();
+    assert_eq!(ureq::post(&format!("{base}/registro")).send_string(&cuerpo).unwrap().status(), 202);
+    assert!(esperar(&receptor, &mut avisos, |a| matches!(a, Aviso::RegistroPendiente { .. })), "no pidió registro");
+    receptor.ordenar(Orden::Registro { aprobar: true });
+
+    // El POST se queda esperando hasta que la persona conteste, por eso va en otro hilo
+    let ruta = carpeta().join("envio.paquete");
+    armar_paquete(&Contenido::Texto("hola por la red".into()), &llaves_receptor.publica, emisor, &ruta, &mut |_| {}).unwrap();
+    let bytes = fs::read(&ruta).unwrap();
+    let mandar = |base: &str, bytes: Vec<u8>| {
+        let url = format!("{base}/mensaje");
+        // Ok trae el JSON del acuse; Err trae el código HTTP (ureq trata 4xx como error)
+        thread::spawn(move || {
+            ureq::post(&url).send_bytes(&bytes).map(|r| r.into_string().unwrap()).map_err(|e| match e {
+                ureq::Error::Status(codigo, _) => codigo,
+                _ => 0,
+            })
+        })
+    };
+
+    let envio = mandar(&base, bytes.clone());
+    assert!(esperar(&receptor, &mut avisos, |a| matches!(a, Aviso::Solicitud { .. })), "no preguntó si se acepta");
+    receptor.ordenar(Orden::Responder(true));
+    assert!(esperar(&receptor, &mut avisos, |a| matches!(a, Aviso::Terminado { .. })), "no terminó");
+    let acuse: Acuse = serde_json::from_str(&envio.join().unwrap().expect("debió responder 200")).unwrap();
+    assert!(acuse.ok, "falló en {:?}", acuse.paso_fallido);
+    tsubakidrop::acuse::verificar(&acuse, &llaves_receptor.publica).expect("el acuse debió ir firmado");
+    assert!(avisos.iter().any(|a| matches!(a, Aviso::Avance(Avance::Bytes { .. }))), "faltó el avance de la descarga");
+
+    // Segundo envío, rechazado: 403 para el emisor y ningún error para la ventana
+    let envio = mandar(&base, bytes);
+    assert!(esperar(&receptor, &mut avisos, |a| matches!(a, Aviso::Solicitud { .. })));
+    receptor.ordenar(Orden::Responder(false));
+    assert_eq!(envio.join().unwrap().err(), Some(403));
+    receptor.ordenar(Orden::Apagar);
+    assert!(esperar(&receptor, &mut avisos, |a| matches!(a, Aviso::Servidor(None))), "no se apagó");
+    let errores: Vec<String> = avisos.iter().filter_map(|a| if let Aviso::Error(e) = a { Some(e.clone()) } else { None }).collect();
+    assert!(errores.is_empty(), "la ventana vio errores: {errores:?}");
+
+    let _ = fs::remove_dir_all(&datos);
+    let _ = fs::remove_dir_all(&recibidos);
+}

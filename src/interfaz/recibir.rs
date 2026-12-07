@@ -15,6 +15,7 @@ use std::path::PathBuf; // Ruta del archivo recibido
 use std::time::Duration; // Para pedir el siguiente cuadro más tarde
 use tsubakidrop::cripto::rsa_llaves::Identidad; // Para darle al hilo su copia de las llaves
 use tsubakidrop::evento::{Avance, Evento, PASOS_RECEPTOR}; // Los avisos de procesar y los 7 pasos
+use tsubakidrop::red::PUERTO_SERVIDOR; // 7878, el puerto del contrato
 
 /// Tiempo mínimo entre un pétalo y el siguiente, en segundos.
 const PAUSA: f64 = 0.6;
@@ -63,6 +64,7 @@ enum Accion {
     Registro(bool), // Aprobó o rechazó el registro
     Responder(bool), // Aceptó o rechazó el envío
     Terminar, // "Listo": de vuelta al reposo
+    Servidor(bool), // "Encender servidor" o "Apagar servidor"
 }
 
 /// Lo que la pantalla Recibir recuerda entre un cuadro y el siguiente.
@@ -79,6 +81,8 @@ pub struct PantallaRecibir {
     caer_en: Option<f64>, // Segundo en que la flor empieza a caer
     bytes: Option<(u64, u64)>, // Avance en bytes del paso que lee el contenido
     error: Option<String>, // Un error fuera de las validaciones (disco, la demo)
+    servidor: Option<String>, // Dónde escucha el servidor; None si está apagado
+    equipo: String, // Nombre con el que este equipo se anuncia en la red
 }
 
 // Default a mano: Camelia no tiene Default, se crea con nueva()
@@ -97,13 +101,15 @@ impl Default for PantallaRecibir {
             caer_en: None,
             bytes: None,
             error: None,
+            servidor: None,
+            equipo: String::new(),
         }
     }
 }
 
 impl PantallaRecibir {
     /// Se llama en cada cuadro, se vea o no la pantalla: arranca el hilo y suelta los avisos.
-    pub fn revisar(&mut self, ctx: &egui::Context, identidad: &EstadoIdentidad) {
+    pub fn revisar(&mut self, ctx: &egui::Context, identidad: &EstadoIdentidad, equipo: &str) {
         // El hilo arranca en cuanto Llaves termina de cargar la identidad, para usar la misma huella
         if self.receptor.is_none() {
             if let EstadoIdentidad::Lista { identidad, .. } = identidad {
@@ -111,6 +117,8 @@ impl PantallaRecibir {
                 let copia = Identidad { privada: identidad.privada.clone(), publica: identidad.publica.clone() };
                 let (datos, recibidos) = receptor::carpetas();
                 self.receptor = Some(Receptor::iniciar(copia, datos, recibidos, ctx.clone()));
+                self.equipo = equipo.to_string();
+                self.ordenar(self.encender()); // El servidor arranca encendido, como en el diseño
             }
         }
         if let Some(r) = &self.receptor {
@@ -144,8 +152,16 @@ impl PantallaRecibir {
     fn aplicar(&mut self, aviso: Aviso, ahora: f64) {
         match aviso {
             Aviso::Listo => {}
-            Aviso::RegistroPendiente { huella } => self.estado = Estado::Registro { huella },
-            Aviso::Solicitud { ip, huella_emisor, tamano } => self.estado = Estado::Solicitud { ip, huella: huella_emisor, tamano },
+            Aviso::Servidor(direccion) => self.servidor = direccion,
+            // Por la red puede llegar algo mientras se ve el final del envío anterior: primero se levanta la flor
+            Aviso::RegistroPendiente { huella } => {
+                self.reposo(ahora);
+                self.estado = Estado::Registro { huella };
+            }
+            Aviso::Solicitud { ip, huella_emisor, tamano } => {
+                self.reposo(ahora);
+                self.estado = Estado::Solicitud { ip, huella: huella_emisor, tamano };
+            }
             Aviso::Avance(Avance::Bytes { hechos, total }) => self.bytes = Some((hechos, total)),
             Aviso::Avance(Avance::Paso(evento)) => self.paso(evento, ahora),
             Aviso::Terminado { acuse, ruta } => {
@@ -232,6 +248,11 @@ impl PantallaRecibir {
         self.estado = Estado::Validando { ip, tamano };
     }
 
+    // La orden de encender: en todas las tarjetas de red (0.0.0.0), en el puerto del contrato, y anunciándose
+    fn encender(&self) -> Orden {
+        Orden::Encender { direccion: format!("0.0.0.0:{PUERTO_SERVIDOR}"), anuncio: Some(self.equipo.clone()) }
+    }
+
     // Manda una orden al hilo, si ya existe
     fn ordenar(&self, orden: Orden) {
         if let Some(r) = &self.receptor {
@@ -271,6 +292,8 @@ impl PantallaRecibir {
                 self.reposo(ahora);
             }
             Accion::Terminar => self.reposo(ahora),
+            Accion::Servidor(true) => self.ordenar(self.encender()),
+            Accion::Servidor(false) => self.ordenar(Orden::Apagar),
         }
     }
 }
@@ -301,7 +324,7 @@ pub fn mostrar(ui: &mut egui::Ui, pantalla: &mut PantallaRecibir, equipo: &str, 
 // El panel de la derecha. Regresa lo que haya pedido la persona
 fn panel(ui: &mut egui::Ui, p: &PantallaRecibir, equipo: &str, identidad: &EstadoIdentidad) -> Option<Accion> {
     let mut accion = None;
-    let (titulo, descripcion) = textos(&p.estado, equipo);
+    let (titulo, descripcion) = textos(&p.estado, equipo, p.servidor.is_some());
     piezas::encabezado(ui, &titulo, &descripcion);
     if let Some(e) = &p.error {
         ui.label(RichText::new(format!("Algo falló: {e}")).color(tema::ROSA));
@@ -399,6 +422,15 @@ fn panel(ui: &mut egui::Ui, p: &PantallaRecibir, equipo: &str, identidad: &Estad
             };
             ui.label(RichText::new(texto).size(12.5).color(tema::TEXTO_MEDIO));
         });
+        // El botón del servidor va pegado a la derecha, solo en reposo, como en el diseño
+        if activo {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let encendido = p.servidor.is_some();
+                if piezas::boton_contorno(ui, if encendido { "Apagar servidor" } else { "Encender servidor" }).clicked() {
+                    accion = Some(Accion::Servidor(!encendido));
+                }
+            });
+        }
     });
     // Los chips de los pasos que se revisan: A y B desaparecen con el modo apagado
     ui.horizontal(|ui| {
@@ -421,11 +453,15 @@ fn panel(ui: &mut egui::Ui, p: &PantallaRecibir, equipo: &str, identidad: &Estad
 }
 
 // Título y descripción de cada estado
-fn textos(estado: &Estado, equipo: &str) -> (String, String) {
+fn textos(estado: &Estado, equipo: &str, encendido: bool) -> (String, String) {
     match estado {
-        Estado::Reposo | Estado::Armando => (
+        Estado::Reposo | Estado::Armando if encendido => (
             "Listo para recibir".into(),
-            format!("Este equipo es {equipo}. Cuando alguien te mande algo, te preguntaremos antes de recibirlo."),
+            format!("Visible en la red como {equipo}. Cuando alguien te mande algo, te preguntaremos antes de recibirlo."),
+        ),
+        Estado::Reposo | Estado::Armando => (
+            "Servidor apagado".into(),
+            "Nadie en la red te puede enviar nada. La demostración de abajo sigue funcionando.".into(),
         ),
         Estado::Registro { .. } => (
             "Un equipo pide registrarse".into(),

@@ -1,8 +1,9 @@
 //! Hilo del receptor: es dueño de las llaves, de los emisores aprobados y de lo ya recibido,
 //! y corre `procesar` lejos de la ventana para que nunca se congele.
 //!
-//! Mientras no exista el servidor (#9), los envíos llegan de la demostración: se arma un
-//! paquete real con el emisor de la librería, se altera como lo haría un atacante y se procesa.
+//! Los envíos llegan por dos caminos que terminan igual: el servidor de la red (#9), que le
+//! entrega cada paquete al hilo con una orden, y la demostración, que arma un paquete real con
+//! el emisor de la librería y lo altera como lo haría un atacante.
 
 use base64::{engine::general_purpose::STANDARD, Engine}; // Base64 estándar, como el resto del proyecto
 use chrono::Utc; // La hora en que empieza a llegar un envío
@@ -10,16 +11,26 @@ use eframe::egui; // Para pedirle a la ventana que se vuelva a dibujar
 use rsa::RsaPublicKey; // La llave pública del emisor que pide registrarse
 use std::collections::{HashMap, HashSet}; // Emisores aprobados y lo ya visto
 use std::fs; // Crear, leer y borrar archivos
+use std::net::SocketAddr; // A dónde se manda el anuncio
 use std::path::{Path, PathBuf}; // Rutas de archivos
+use std::sync::atomic::{AtomicBool, Ordering}; // Bandera para detener el anuncio desde otro hilo
 use std::sync::mpsc::{self, Receiver, Sender}; // Canales para hablar entre hilos
+use std::sync::Arc; // Para compartir el Manejador y la bandera entre hilos
 use std::thread; // Para crear el hilo del receptor
+use std::time::Duration; // Cuánto espera el servidor a que la persona conteste
 use tsubakidrop::acuse::Acuse; // La respuesta firmada que regresa procesar
 use tsubakidrop::cripto::hashes; // SHA-512 para recalcular el hash en la demo
 use tsubakidrop::cripto::rsa_llaves::{self, Identidad}; // Llaves de este equipo y del emisor de la demo
 use tsubakidrop::emisor_flujo::{armar_paquete, Contenido}; // El emisor real arma los paquetes de la demo
-use tsubakidrop::evento::Avance; // Los avisos que manda procesar
+use tsubakidrop::evento::{Avance, Evento}; // Los avisos que manda procesar
 use tsubakidrop::paquete::Encabezado; // Para alterar el encabezado en la demo
 use tsubakidrop::receptor_flujo::{self, ContextoReceptor}; // El receptor de la librería
+use tsubakidrop::red::descubrimiento::{self, Anuncio}; // Para anunciarse en la red (de Santos)
+use tsubakidrop::red::servidor::{AvisoServidor, Manejador, Servidor}; // El servidor HTTP (de Santos)
+use tsubakidrop::red::PUERTO_DESCUBRIMIENTO; // Puerto UDP de los anuncios
+
+/// Cuánto espera el servidor a que la persona acepte un envío, como pide el #9.
+const ESPERA: Duration = Duration::from_secs(60);
 
 /// Tamaño del archivo de la demostración: suficiente para que se vea avanzar la barra.
 const TAM_DEMO: usize = 24 * 1024 * 1024;
@@ -69,11 +80,16 @@ pub enum Orden {
     Simular(Escenario), // La demostración: armar un envío alterado así
     Registro { aprobar: bool }, // La respuesta de la persona al registro pendiente
     Responder(bool), // La respuesta de la persona al «¿Aceptar envío?»
+    Encender { direccion: String, anuncio: Option<String> }, // Enciende el servidor; con nombre, también se anuncia
+    Apagar, // Apaga el servidor y deja de anunciarse
+    Red(AvisoServidor), // Algo que contó el servidor (lo trae el hilo puente)
+    Procesar { ruta: PathBuf, acuse: Sender<Acuse> }, // El servidor entrega un paquete y espera el acuse
 }
 
 /// Lo que el hilo del receptor le cuenta a la ventana.
 pub enum Aviso {
     Listo, // Ya está esperando órdenes
+    Servidor(Option<String>), // Dónde escucha el servidor, o None si está apagado
     RegistroPendiente { huella: String }, // Un emisor quiere registrarse; la huella la declara él
     Solicitud { ip: String, huella_emisor: String, tamano: u64 }, // Alguien quiere enviar; nada de esto está verificado
     Avance(Avance), // Un paso de procesar o el avance en bytes
@@ -93,8 +109,9 @@ impl Receptor {
     pub fn iniciar(identidad: Identidad, dir_datos: PathBuf, dir_recibidos: PathBuf, ventana: egui::Context) -> Self {
         let (tx_orden, rx_orden) = mpsc::channel(); // Canal de la ventana hacia el hilo
         let (tx_aviso, rx_aviso) = mpsc::channel(); // Canal del hilo hacia la ventana
+        let yo = tx_orden.clone(); // El hilo guarda una copia para dársela al servidor
         // move: el hilo se lleva sus propias copias de todo lo que usa
-        thread::spawn(move || trabajar(identidad, dir_datos, dir_recibidos, rx_orden, tx_aviso, ventana));
+        thread::spawn(move || trabajar(identidad, dir_datos, dir_recibidos, yo, rx_orden, tx_aviso, ventana));
         Self { ordenes: tx_orden, avisos: rx_aviso }
     }
 
@@ -130,11 +147,25 @@ struct Hilo {
     demo: Option<Identidad>, // Las llaves del emisor de la demo; se cargan la primera vez
     registro: Option<(String, RsaPublicKey)>, // Huella y llave del emisor que espera aprobación
     escenario_en_espera: Option<Escenario>, // La demo que espera a que se resuelva el registro
-    envio: Option<PathBuf>, // El paquete que espera el «¿Aceptar envío?»
+    envio: Option<PathBuf>, // El paquete de la demo que espera el «¿Aceptar envío?»
+    yo: Sender<Orden>, // Copia del canal de órdenes, para el servidor y su hilo puente
+    servidor: Option<(Servidor, Arc<AtomicBool>)>, // El servidor encendido y la bandera que detiene el anuncio
+    respuesta: Option<Sender<bool>>, // Por aquí se contesta el «¿Aceptar envío?» de un envío por la red
+    rechazado: bool, // La persona rechazó un envío por la red: el error que avisa el servidor ya se sabe
 }
 
-// El cuerpo del hilo: atiende órdenes hasta que se cierre la ventana
-fn trabajar(identidad: Identidad, dir_datos: PathBuf, dir_recibidos: PathBuf, ordenes: Receiver<Orden>, avisos: Sender<Aviso>, ventana: egui::Context) {
+// El cuerpo del hilo: atiende órdenes hasta que se cierre la ventana.
+// Como el hilo guarda una copia de su propio canal (yo), el for no termina solo: se acaba con la app
+#[allow(clippy::too_many_arguments)] // Son 7: los datos del hilo, sus dos canales y la ventana
+fn trabajar(
+    identidad: Identidad,
+    dir_datos: PathBuf,
+    dir_recibidos: PathBuf,
+    yo: Sender<Orden>,
+    ordenes: Receiver<Orden>,
+    avisos: Sender<Aviso>,
+    ventana: egui::Context,
+) {
     let ctx = ContextoReceptor {
         identidad,
         emisores: HashMap::new(),
@@ -142,7 +173,20 @@ fn trabajar(identidad: Identidad, dir_datos: PathBuf, dir_recibidos: PathBuf, or
         modo_defensa: true, // Encendido por defecto: es lo seguro fuera de la demostración
         dir_recibidos,
     };
-    let mut hilo = Hilo { ctx, dir_datos, avisos, ventana, demo: None, registro: None, escenario_en_espera: None, envio: None };
+    let mut hilo = Hilo {
+        ctx,
+        dir_datos,
+        avisos,
+        ventana,
+        demo: None,
+        registro: None,
+        escenario_en_espera: None,
+        envio: None,
+        yo,
+        servidor: None,
+        respuesta: None,
+        rechazado: false,
+    };
     hilo.avisar(Aviso::Listo);
 
     // for sobre un Receiver espera cada orden; termina cuando la ventana se cierra y suelta su Sender
@@ -165,6 +209,91 @@ impl Hilo {
             Orden::Simular(escenario) => self.simular(escenario),
             Orden::Registro { aprobar } => self.resolver_registro(aprobar),
             Orden::Responder(aceptar) => self.responder(aceptar),
+            Orden::Encender { direccion, anuncio } => self.encender(&direccion, anuncio),
+            Orden::Apagar => self.apagar(),
+            Orden::Red(aviso) => self.de_la_red(aviso),
+            Orden::Procesar { ruta, acuse } => {
+                let _ = acuse.send(self.procesar(&ruta)); // El servidor espera esta respuesta para contestarle al emisor
+            }
+        }
+    }
+
+    // Enciende el servidor en `direccion` y, si trae nombre, anuncia este equipo en la red
+    fn encender(&mut self, direccion: &str, anuncio: Option<String>) {
+        if self.servidor.is_some() {
+            return; // Ya está encendido
+        }
+        let huella = rsa_llaves::huella(&self.ctx.identidad.publica);
+        let pem = match rsa_llaves::publica_a_pem(&self.ctx.identidad.publica) {
+            Ok(pem) => pem,
+            Err(e) => return self.avisar(Aviso::Error(format!("no se pudo preparar la llave pública: {e}"))),
+        };
+        // Hilo puente: lo que avisa el servidor entra a este hilo como una orden más, en orden
+        let (tx_red, rx_red) = mpsc::channel();
+        let yo = self.yo.clone();
+        thread::spawn(move || {
+            for aviso in rx_red {
+                if yo.send(Orden::Red(aviso)).is_err() {
+                    break; // El hilo del receptor ya no existe
+                }
+            }
+        });
+        let manejador = Arc::new(Puente { ordenes: self.yo.clone(), pem, huella: huella.clone() });
+        let servidor = match Servidor::iniciar(direccion, manejador, tx_red, ESPERA) {
+            Ok(servidor) => servidor,
+            Err(e) => {
+                self.avisar(Aviso::Error(format!("no se pudo encender el servidor: {e}")));
+                return self.avisar(Aviso::Servidor(None));
+            }
+        };
+        let escucha = servidor.direccion(); // Ej. "0.0.0.0:7878"; con el puerto 0 dice cuál eligió el sistema
+        let parar = Arc::new(AtomicBool::new(false));
+        if let Some(nombre) = anuncio {
+            // rsplit(':') corta desde la derecha: lo primero que sale es el puerto
+            let puerto = escucha.as_deref().and_then(|d| d.rsplit(':').next()).and_then(|p| p.parse().ok()).unwrap_or(0);
+            let anuncio = Anuncio { app: descubrimiento::APP.to_string(), nombre, puerto, huella };
+            let destino = SocketAddr::from(([255, 255, 255, 255], PUERTO_DESCUBRIMIENTO)); // Broadcast: toda la red local
+            if let Err(e) = descubrimiento::anunciar(anuncio, destino, Arc::clone(&parar)) {
+                self.avisar(Aviso::Error(format!("el servidor está encendido, pero no se pudo anunciar en la red: {e}")));
+            }
+        }
+        self.servidor = Some((servidor, parar));
+        self.avisar(Aviso::Servidor(escucha));
+    }
+
+    // Apaga el servidor y detiene el anuncio
+    fn apagar(&mut self) {
+        if let Some((servidor, parar)) = self.servidor.take() {
+            parar.store(true, Ordering::Relaxed); // El hilo del anuncio lo ve en su siguiente vuelta y termina
+            servidor.detener();
+        }
+        self.avisar(Aviso::Servidor(None));
+    }
+
+    // Lo que avisa el servidor se traduce a los mismos avisos que usa la demo
+    fn de_la_red(&mut self, aviso: AvisoServidor) {
+        match aviso {
+            AvisoServidor::Solicitud { ip, huella_emisor, tamano, responder } => {
+                self.respuesta = Some(responder); // Se contesta cuando la persona elija
+                let huella_emisor = huella_emisor.unwrap_or_else(|| "no se pudo leer".to_string());
+                self.avisar(Aviso::Solicitud { ip, huella_emisor, tamano });
+            }
+            AvisoServidor::RegistroPendiente { pem } => match rsa_llaves::publica_desde_pem(&pem) {
+                Ok(publica) => {
+                    let huella = rsa_llaves::huella(&publica);
+                    self.registro = Some((huella.clone(), publica));
+                    self.avisar(Aviso::RegistroPendiente { huella });
+                }
+                Err(e) => self.avisar(Aviso::Error(format!("llegó un registro con una llave que no se puede leer: {e}"))),
+            },
+            AvisoServidor::Recibiendo { hechos, total } => self.avisar(Aviso::Avance(Avance::Bytes { hechos, total })),
+            AvisoServidor::Error(motivo) => {
+                self.respuesta = None; // Si había una solicitud esperando, el servidor ya la rechazó
+                // Si la persona acaba de rechazar, el aviso "envío rechazado por la persona" no es un error
+                if !std::mem::take(&mut self.rechazado) {
+                    self.avisar(Aviso::Error(motivo));
+                }
+            }
         }
     }
 
@@ -209,13 +338,25 @@ impl Hilo {
         }
     }
 
-    // Respuesta al «¿Aceptar envío?»: aceptado, se procesa; rechazado, se borra sin abrirlo
+    // Respuesta al «¿Aceptar envío?». Si el envío llegó por la red, la respuesta va al servidor
+    // (que recibe los bloques y entrega el paquete con Orden::Procesar). Si es de la demo,
+    // aceptado se procesa y rechazado se borra sin abrirlo
     fn responder(&mut self, aceptar: bool) {
+        if let Some(respuesta) = self.respuesta.take() {
+            self.rechazado = !aceptar;
+            let _ = respuesta.send(aceptar);
+            return;
+        }
         let Some(ruta) = self.envio.take() else { return }; // let else: si no hay envío esperando, no hay nada que hacer
         if !aceptar {
             let _ = fs::remove_file(&ruta);
             return;
         }
+        self.procesar(&ruta);
+    }
+
+    // Corre las validaciones, le cuenta a la ventana cada paso y regresa el acuse
+    fn procesar(&mut self, ruta: &Path) -> Acuse {
         // Copias para la closure de avisos, así no choca con el préstamo de self.ctx
         let avisos = self.avisos.clone();
         let ventana = self.ventana.clone();
@@ -223,9 +364,16 @@ impl Hilo {
             let _ = avisos.send(Aviso::Avance(avance));
             ventana.request_repaint();
         };
-        match receptor_flujo::procesar(&ruta, &mut self.ctx, Utc::now(), &mut reenviar) {
-            Ok(resultado) => self.avisar(Aviso::Terminado { acuse: resultado.acuse, ruta: resultado.ruta_guardada }),
-            Err(e) => self.avisar(Aviso::Error(format!("no se pudo firmar el acuse: {e}"))),
+        match receptor_flujo::procesar(ruta, &mut self.ctx, Utc::now(), &mut reenviar) {
+            Ok(resultado) => {
+                let acuse = resultado.acuse.clone(); // Una copia para la ventana y otra para el emisor
+                self.avisar(Aviso::Terminado { acuse: resultado.acuse, ruta: resultado.ruta_guardada });
+                acuse
+            }
+            Err(e) => {
+                self.avisar(Aviso::Error(format!("no se pudo firmar el acuse: {e}")));
+                acuse_sin_firma(&format!("no se pudo firmar el acuse: {e}"))
+            }
         }
     }
 
@@ -258,6 +406,41 @@ impl Hilo {
             .map_err(|e| format!("el emisor de la demo no pudo armar el paquete: {e}"))?;
         alterar(&destino, escenario)?;
         Ok((destino, huella))
+    }
+}
+
+/// El Manejador que le pide el servidor de Santos: no valida nada él mismo, le pasa cada
+/// paquete al hilo del receptor, que es el único dueño de las llaves y de lo ya visto.
+struct Puente {
+    ordenes: Sender<Orden>, // Canal hacia el hilo del receptor
+    pem: String, // La llave pública de este equipo, para GET /llave-publica
+    huella: String, // Su huella
+}
+
+// Manejador es un trait (como una interfaz de Java o C#): aquí se cumplen sus dos métodos
+impl Manejador for Puente {
+    fn llave_publica(&self) -> (String, String) {
+        (self.pem.clone(), self.huella.clone())
+    }
+
+    // Lo llama el servidor desde su hilo, con el paquete ya guardado en disco. Espera aquí el acuse
+    fn procesar(&self, cuerpo: &Path) -> Acuse {
+        let (tx, rx) = mpsc::channel(); // Canal de un solo uso para la respuesta
+        let _ = self.ordenes.send(Orden::Procesar { ruta: cuerpo.to_path_buf(), acuse: tx });
+        rx.recv().unwrap_or_else(|_| acuse_sin_firma("el receptor se cerró antes de terminar")) // recv espera hasta que llegue
+    }
+}
+
+/// Acuse de rechazo sin firma, para cuando no se pudo firmar. El emisor no lo podrá verificar,
+/// así que lo tratará como una respuesta no confiable.
+fn acuse_sin_firma(motivo: &str) -> Acuse {
+    Acuse {
+        id: String::new(),
+        sha512_paquete: String::new(),
+        ok: false,
+        paso_fallido: Some("Acuse".to_string()),
+        eventos: vec![Evento::fallo("Acuse", motivo)],
+        firma: String::new(), // Vacía: verificar va a fallar del lado del emisor
     }
 }
 

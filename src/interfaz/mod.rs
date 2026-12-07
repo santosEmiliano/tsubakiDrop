@@ -144,7 +144,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.identidad.revisar(); // ¿Ya terminó de cargar las llaves?
         self.cercanos.revisar(Instant::now()); // Recoge anuncios nuevos y quita a los que se fueron
-        self.recibir.revisar(ui.ctx(), &self.identidad.estado); // Arranca el receptor y suelta sus avisos
+        self.recibir.revisar(ui.ctx(), &self.identidad.estado, &self.equipo); // Arranca el receptor y suelta sus avisos
         // Los anuncios llegan por la red sin que nadie mueva el mouse, y egui solo redibuja
         // cuando pasa algo. Mientras se ve Enviar, pedimos un redibujo cada medio segundo
         if self.seccion == Seccion::Enviar {

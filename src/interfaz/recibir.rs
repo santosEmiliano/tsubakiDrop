@@ -44,6 +44,9 @@ enum Estado {
     Validando { ip: String, tamano: u64 }, // Corren las validaciones
     Listo { ruta: Option<PathBuf>, pasos: usize }, // Pasó todo y quedó guardado
     Fallo { clave: String, detalle: String }, // Falló un paso y se borró todo
+    // Un emisor se empareja. `confirmar` es true cuando ya tecleó el código y toca decidir
+    Emparejando { ip: String, huella: String, codigo: String, confirmar: bool },
+    Emparejado { huella: String }, // Su llave quedó aprobada
 }
 
 /// Cómo va un paso en la lista de la derecha.
@@ -64,6 +67,7 @@ enum Accion {
     Simular, // "Simular envío entrante"
     Registro(bool), // Aprobó o rechazó el registro
     Responder(bool), // Aceptó o rechazó el envío
+    Emparejamiento(bool), // El código coincide o no
     Terminar, // "Listo": De vuelta al reposo
     Servidor(bool), // "Encender servidor" o "Apagar servidor"
 }
@@ -189,6 +193,19 @@ impl PantallaRecibir {
                     self.estado = Estado::Fallo { clave, detalle };
                 }
             }
+            Aviso::Codigo { ip, huella, codigo } => {
+                self.reposo(ahora);
+                self.error = None;
+                self.estado = Estado::Emparejando { ip, huella, codigo, confirmar: false };
+            }
+            Aviso::ConfirmarCodigo { ip, huella, codigo } => {
+                self.reposo(ahora);
+                self.estado = Estado::Emparejando { ip, huella, codigo, confirmar: true };
+            }
+            Aviso::Emparejado { huella } => {
+                self.reposo(ahora);
+                self.estado = Estado::Emparejado { huella };
+            }
             Aviso::Error(e) => {
                 self.error = Some(e);
                 self.reposo(ahora);
@@ -306,6 +323,10 @@ impl PantallaRecibir {
                 self.ordenar(Orden::Responder(false)); // El hilo lo borra sin abrirlo
                 self.reposo(ahora);
             }
+            Accion::Emparejamiento(aprobar) => {
+                self.ordenar(Orden::Emparejamiento { aprobar });
+                self.reposo(ahora); // Si se aprobó, el hilo avisa Emparejado enseguida
+            }
             Accion::Terminar => self.reposo(ahora),
             Accion::Servidor(true) => self.ordenar(self.encender()),
             Accion::Servidor(false) => self.ordenar(Orden::Apagar),
@@ -379,8 +400,7 @@ fn panel(ui: &mut egui::Ui, p: &PantallaRecibir, equipo: &str, identidad: &Estad
         Estado::Reposo => {
             piezas::tarjeta(ui, |ui| {
                 piezas::rotulo(ui, "Código de emparejamiento");
-                // El código sale del emparejamiento (#12), que todavía no existe
-                ui.label(tema::mono("Se genera al emparejar", 18.0).color(tema::TEXTO_SUAVE));
+                ui.label(tema::mono("Aparece al emparejar", 18.0).color(tema::TEXTO_SUAVE));
                 ui.label(RichText::new("Díctaselo a quien te envía y confirma cuando te diga que coincide.").size(13.0).color(tema::TEXTO_MEDIO));
             });
         }
@@ -414,6 +434,44 @@ fn panel(ui: &mut egui::Ui, p: &PantallaRecibir, equipo: &str, identidad: &Estad
                         accion = Some(Accion::Responder(false));
                     }
                 });
+            });
+        }
+        Estado::Emparejando { huella, codigo, confirmar, .. } => {
+            piezas::tarjeta(ui, |ui| {
+                piezas::rotulo(ui, "Código de emparejamiento");
+                ui.label(tema::mono(en_dos_grupos(codigo), 38.0).color(tema::TEXTO)); // Grande: Se compara a ojo
+                ui.label(RichText::new("Díctaselo a quien te envía y confirma cuando te diga que coincide.").size(13.0).color(tema::TEXTO_MEDIO));
+                ui.add_space(8.0);
+                piezas::rotulo(ui, "Huella de su llave pública");
+                ui.label(tema::mono(huella, 14.0).color(tema::TEXTO));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if *confirmar {
+                        if piezas::boton_principal(ui, "Coincide, confirmar", true).clicked() {
+                            accion = Some(Accion::Emparejamiento(true));
+                        }
+                        if piezas::boton_contorno(ui, "No coincide").clicked() {
+                            accion = Some(Accion::Emparejamiento(false));
+                        }
+                    } else {
+                        ui.spinner();
+                        ui.label(RichText::new("Esperando a que teclee el código…").color(tema::TEXTO_MEDIO));
+                        // Si nunca lo teclea bien, esto cierra la tarjeta
+                        if piezas::boton_contorno(ui, "Cerrar").clicked() {
+                            accion = Some(Accion::Terminar);
+                        }
+                    }
+                });
+            });
+        }
+        Estado::Emparejado { huella } => {
+            piezas::tarjeta(ui, |ui| {
+                piezas::rotulo(ui, "Huella de la llave aprobada");
+                ui.label(tema::mono(huella, 14.0).color(tema::TEXTO));
+                ui.add_space(6.0);
+                if piezas::boton_contorno(ui, "Listo").clicked() {
+                    accion = Some(Accion::Terminar);
+                }
             });
         }
         Estado::Validando { .. } | Estado::Listo { .. } | Estado::Fallo { .. } => {
@@ -505,10 +563,30 @@ fn textos(estado: &Estado, equipo: &str, encendido: bool) -> (String, String) {
             "Archivo recibido".into(),
             format!("Pasaron las {pasos} validaciones. El archivo es idéntico al que se envió."),
         ),
+        Estado::Emparejando { ip, confirmar: false, .. } => (
+            "Un equipo quiere emparejarse".into(),
+            format!("Desde {ip}. Que escriba en su pantalla el código que ves aquí."),
+        ),
+        Estado::Emparejando { ip, confirmar: true, .. } => (
+            "¿Coincide el código?".into(),
+            format!("{ip} ya lo tecleó. Confirma solo si es la persona que esperas."),
+        ),
+        Estado::Emparejado { .. } => (
+            "Equipo emparejado".into(),
+            "Desde ahora sus firmas se comprueban con esta llave (paso B).".into(),
+        ),
         Estado::Fallo { clave, .. } => (
             "Mensaje descartado y borrado".into(),
             format!("Pétalo {clave} marchito: La flor cayó entera y el mensaje se borró."),
         ),
+    }
+}
+
+// "482913" → "482 913", más fácil de dictar. get(..3) regresa None en vez de tronar si el texto es corto
+fn en_dos_grupos(codigo: &str) -> String {
+    match (codigo.get(..3), codigo.get(3..)) {
+        (Some(primero), Some(segundo)) => format!("{primero} {segundo}"),
+        _ => codigo.to_string(),
     }
 }
 

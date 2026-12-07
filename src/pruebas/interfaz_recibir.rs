@@ -70,3 +70,28 @@ fn apagar_el_servidor_no_cambia_el_modo_defensa() {
     assert!(p.defensa, "el modo defensa debe seguir encendido");
     assert_eq!(p.camelia.estado(0), Some(Petalo::Lleno)); // A sigue lleno: el escudo no se abrió
 }
+
+#[test]
+// El código se muestra al llegar, pide decisión cuando el emisor lo tecleó y un error cierra la tarjeta
+fn la_pantalla_sigue_el_emparejamiento() {
+    let mut p = PantallaRecibir::default();
+    let datos = || ("192.168.1.57".to_string(), "AAAA BBBB".to_string(), "482913".to_string());
+    let (ip, huella, codigo) = datos();
+    p.aplicar(Aviso::Codigo { ip, huella, codigo }, 0.0);
+    assert!(matches!(p.estado, Estado::Emparejando { confirmar: false, .. }));
+    let (ip, huella, codigo) = datos();
+    p.aplicar(Aviso::ConfirmarCodigo { ip, huella, codigo }, 1.0);
+    assert!(matches!(p.estado, Estado::Emparejando { confirmar: true, .. }));
+    p.aplicar(Aviso::Emparejado { huella: "AAAA BBBB".into() }, 2.0);
+    assert!(matches!(p.estado, Estado::Emparejado { .. }));
+    p.aplicar(Aviso::Error("venció".into()), 3.0);
+    assert!(matches!(p.estado, Estado::Reposo));
+}
+
+#[test]
+// El código va en dos grupos de tres, y un texto raro no hace tronar la ventana
+fn el_codigo_se_muestra_en_dos_grupos() {
+    assert_eq!(en_dos_grupos("092157"), "092 157");
+    assert_eq!(en_dos_grupos("12"), "12");
+    assert_eq!(en_dos_grupos(""), "");
+}

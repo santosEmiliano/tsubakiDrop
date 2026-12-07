@@ -73,18 +73,40 @@ fn limpiar_nombre(nombre: &str) -> String {
     if limpio.is_empty() { "Equipo sin nombre".to_string() } else { limpio }
 }
 
-// Lo usa el receptor: arranca un hilo que se anuncia cada segundo hasta que `parar` sea true
-pub fn anunciar(anuncio: Anuncio, destino: SocketAddr, parar: Arc<AtomicBool>) -> Result<JoinHandle<()>, ErrorCanal> {
+// La IP de la tarjeta por la que este equipo sale a la red (la que tiene puerta de enlace)
+// connect en UDP no manda nada: solo hace que el sistema elija la ruta, y local_addr dice desde qué IP saldría.
+// 192.0.2.1 es una dirección reservada para ejemplos. Si no hay red, regresa 0.0.0.0 ("cualquiera")
+fn ip_de_salida() -> Ipv4Addr {
+    let ruta = UdpSocket::bind("0.0.0.0:0").and_then(|s| s.connect("192.0.2.1:9").and_then(|()| s.local_addr()));
+    match ruta {
+        Ok(SocketAddr::V4(local)) => *local.ip(),
+        _ => Ipv4Addr::UNSPECIFIED,
+    }
+}
+
+// El socket desde el que se manda un anuncio. Para un broadcast se fija la IP de salida: si no, Windows lo manda
+// por una sola tarjeta y puede elegir una virtual (WSL, Hyper-V, VirtualBox, VPN), y nadie lo recibe
+fn abrir_anunciador(destino: SocketAddr) -> Result<UdpSocket, ErrorCanal> {
+    let es_broadcast = matches!(destino, SocketAddr::V4(d) if d.ip().is_broadcast());
+    let origen = if es_broadcast { ip_de_salida() } else { Ipv4Addr::UNSPECIFIED };
     // Puerto 0 equivale a que el sistema elija uno libre para enviar
-    let socket = UdpSocket::bind("0.0.0.0:0").map_err(|e| ErrorCanal::Red(format!("no se pudo abrir el socket: {e}")))?;
-    
+    let socket = UdpSocket::bind((origen, 0)).map_err(|e| ErrorCanal::Red(format!("no se pudo abrir el socket: {e}")))?;
     // Sin esto el sistema no deja mandar el broadcast
     socket.set_broadcast(true).map_err(|e| ErrorCanal::Red(format!("no se pudo activar el broadcast: {e}")))?;
+    Ok(socket)
+}
+
+// Lo usa el receptor: arranca un hilo que se anuncia cada segundo hasta que `parar` sea true
+pub fn anunciar(anuncio: Anuncio, destino: SocketAddr, parar: Arc<AtomicBool>) -> Result<JoinHandle<()>, ErrorCanal> {
+    abrir_anunciador(destino)?; // Se prueba una vez aquí para avisar del error a quien llama
 
     let bytes = codificar(&anuncio); // El anuncio no cambia, así que se codifica una sola vez
-    let manija = thread::spawn(move || { // Hilo nuevo, el move le pasa la propiedad de socket, bytes y parar
+    let manija = thread::spawn(move || { // Hilo nuevo, el move le pasa la propiedad de bytes y parar
         while !parar.load(Ordering::Relaxed) { // Mientras nadie ponga `parar` en true
-            let _ = socket.send_to(&bytes, destino); // Lo manda, si falla un envío se ignora y se intenta en el siguiente
+            // Se abre en cada vuelta: así, si se cambia de red (otra IP), el siguiente anuncio ya sale bien
+            if let Ok(socket) = abrir_anunciador(destino) {
+                let _ = socket.send_to(&bytes, destino); // Si falla un envío se ignora y se intenta en el siguiente
+            }
             thread::sleep(Duration::from_secs(1)); // Duerme un segundo
         }
     });
@@ -301,5 +323,14 @@ mod pruebas {
         let (tx, _rx) = std::sync::mpsc::channel();
         let resultado = escuchar(puerto, tx, Arc::new(AtomicBool::new(false)));
         assert!(matches!(resultado, Err(ErrorCanal::Red(_)))); // matches! comprueba que sea esa variante
+    }
+
+    #[test]
+    // Un broadcast sale desde la IP de la tarjeta con salida a la red; lo demás (como las pruebas en 127.0.0.1) no se fija
+    fn el_broadcast_sale_por_la_tarjeta_de_la_red() {
+        let ip_de = |destino: &str| abrir_anunciador(destino.parse().unwrap()).unwrap().local_addr().unwrap().ip();
+        assert_eq!(ip_de("255.255.255.255:7879"), std::net::IpAddr::V4(ip_de_salida()));
+        assert!(!ip_de_salida().is_loopback());
+        assert_eq!(ip_de("127.0.0.1:7879"), std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     }
 }

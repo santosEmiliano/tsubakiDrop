@@ -242,3 +242,60 @@ fn apagar_y_encender_libera_el_puerto() {
         assert!(esperar(&receptor, &mut avisos, |a| matches!(a, Aviso::Servidor(None))), "vuelta {vuelta}: no se apagó");
     }
 }
+
+#[test]
+// Emparejamiento por la red con el Cliente de verdad: Con «No coincide» no se aprueba nada; con «Coincide»
+// la llave queda aprobada y un envío suyo pasa la firma (paso B)
+fn emparejar_por_la_red_aprueba_la_llave() {
+    use tsubakidrop::red::cliente::Cliente;
+    let datos = carpeta();
+    let recibidos = carpeta();
+    let receptor = Receptor::iniciar(identidad_receptor(), datos.clone(), recibidos.clone(), egui::Context::default());
+    let mut avisos = Vec::new();
+    receptor.ordenar(Orden::Encender { direccion: "127.0.0.1:0".into(), anuncio: None });
+    assert!(esperar(&receptor, &mut avisos, |a| matches!(a, Aviso::Servidor(Some(_)))), "no se encendió");
+    let Some(Aviso::Servidor(Some(direccion))) = avisos.pop() else { panic!("el último aviso no es Servidor") };
+
+    let (llaves_receptor, emisor) = llaves();
+    let pem = rsa_llaves::publica_a_pem(&emisor.publica).unwrap();
+    // Un envío del emisor de la demo; regresa el paso que falló (None si pasó todo)
+    let mandar = |avisos: &mut Vec<Aviso>| {
+        let ruta = carpeta().join("envio.paquete");
+        armar_paquete(&Contenido::Texto("hola".into()), &llaves_receptor.publica, emisor, &ruta, &mut |_| {}).unwrap();
+        let destino = direccion.clone();
+        let envio = thread::spawn(move || Cliente::nuevo(None).unwrap().enviar(&destino, &ruta).unwrap());
+        assert!(esperar(&receptor, avisos, |a| matches!(a, Aviso::Solicitud { .. })));
+        receptor.ordenar(Orden::Responder(true));
+        assert!(esperar(&receptor, avisos, |a| matches!(a, Aviso::Terminado { .. })));
+        envio.join().unwrap().paso_fallido
+    };
+
+    for coincide in [false, true] {
+        let cliente = Cliente::nuevo(None).unwrap();
+        let pendiente = cliente.iniciar_emparejamiento(&direccion, &pem).unwrap();
+        assert!(esperar(&receptor, &mut avisos, |a| matches!(a, Aviso::Codigo { .. })), "no mostró el código");
+        let Some(Aviso::Codigo { codigo, huella, .. }) = avisos.pop() else { panic!("el último aviso no es Codigo") };
+        assert!(pendiente.codigo_coincide(&codigo), "los dos lados deben calcular el mismo código");
+        assert_eq!(huella, rsa_llaves::huella(&emisor.publica));
+
+        let firma = rsa_llaves::firmar_pss(&emisor.privada, pendiente.texto_a_firmar()).unwrap();
+        let destino = direccion.clone();
+        let confirmacion = thread::spawn(move || cliente.confirmar_emparejamiento(&destino, &pendiente, &firma));
+        assert!(esperar(&receptor, &mut avisos, |a| matches!(a, Aviso::ConfirmarCodigo { .. })), "no pidió confirmar");
+        receptor.ordenar(Orden::Emparejamiento { aprobar: coincide });
+        assert_eq!(confirmacion.join().unwrap().is_ok(), coincide);
+
+        if coincide {
+            assert!(esperar(&receptor, &mut avisos, |a| matches!(a, Aviso::Emparejado { .. })), "no avisó");
+            assert_eq!(mandar(&mut avisos), None);
+        } else {
+            assert_eq!(mandar(&mut avisos).as_deref(), Some("B Firma"));
+        }
+    }
+    let errores: Vec<String> = avisos.iter().filter_map(|a| if let Aviso::Error(e) = a { Some(e.clone()) } else { None }).collect();
+    assert!(errores.is_empty(), "la ventana vio errores: {errores:?}");
+    receptor.ordenar(Orden::Apagar);
+
+    let _ = fs::remove_dir_all(&datos);
+    let _ = fs::remove_dir_all(&recibidos);
+}

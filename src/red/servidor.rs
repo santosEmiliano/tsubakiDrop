@@ -403,6 +403,27 @@ mod pruebas { // Solo se compila al correr los tests
         }
     }
 
+    // Las pruebas corren en paralelo y las que aceptan un envío crean archivos en la carpeta temporal.
+    // Este candado las pone en fila con la que cuenta esos archivos, para que no se confundan
+    static TEMPORALES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    // Pide el turno. Si otra prueba falló con el candado tomado, igual se sigue usando (into_inner)
+    fn bloquear_temporales() -> std::sync::MutexGuard<'static, ()> {
+        TEMPORALES.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    // Nombres de los archivos del servidor que hay ahora en la carpeta temporal, ordenados
+    fn archivos_temporales() -> Vec<String> {
+        let mut nombres: Vec<String> = std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .filter_map(|e| e.ok()) // filter_map se queda con los Ok y descarta los errores
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with("tsubakidrop-") && n.ends_with(".bin"))
+            .collect();
+        nombres.sort();
+        nombres
+    }
+
     // Enciende un servidor en un puerto libre (el 0 le pide uno al sistema operativo)
     fn encender() -> (Servidor, String, std::sync::mpsc::Receiver<AvisoServidor>) {
         encender_con(Duration::from_secs(2))
@@ -554,6 +575,7 @@ mod pruebas { // Solo se compila al correr los tests
     #[test]
     // Si la persona acepta, la Solicitud trae la IP, la huella declarada y el tamaño exacto del cuerpo
     fn la_solicitud_trae_ip_huella_y_tamano() {
+        let _candado = bloquear_temporales();
         let (servidor, base, rx) = encender();
         let cuerpo = paquete("AAAA:BBBB", 1000);
         let interfaz = contestar_solicitud(rx, true);
@@ -654,6 +676,7 @@ mod pruebas { // Solo se compila al correr los tests
     // El Manejador recibe el paquete idéntico byte por byte, el acuse llega como JSON con 200
     // y el archivo temporal ya no existe cuando se responde
     fn un_envio_aceptado_llega_igual_al_manejador() {
+        let _candado = bloquear_temporales();
         let falso = Falso::nuevo(true);
         let (servidor, base, rx) = encender_con_manejador(falso.clone(), Duration::from_secs(2));
         let cuerpo = paquete("H", 3000);
@@ -674,6 +697,7 @@ mod pruebas { // Solo se compila al correr los tests
     #[test]
     // Si el acuse trae un fallo, la respuesta es 400 y el cuerpo sigue siendo el acuse
     fn un_acuse_con_fallo_da_400() {
+        let _candado = bloquear_temporales();
         let falso = Falso::nuevo(false);
         let (servidor, base, rx) = encender_con_manejador(falso.clone(), Duration::from_secs(2));
         let interfaz = contestar_solicitud(rx, true);
@@ -693,6 +717,7 @@ mod pruebas { // Solo se compila al correr los tests
     #[test]
     // Un envío que se corta a la mitad da 400, no llega al Manejador y deja un aviso de error
     fn un_envio_cortado_da_400_y_no_llega_al_manejador() {
+        let _candado = bloquear_temporales();
         let falso = Falso::nuevo(true);
         let (servidor, _base, rx) = encender_con_manejador(falso.clone(), Duration::from_secs(2));
         let direccion = servidor.direccion().unwrap();
@@ -722,6 +747,7 @@ mod pruebas { // Solo se compila al correr los tests
     #[test]
     // El avance llega en aumento, con el total correcto, y el último aviso es "todo recibido"
     fn el_avance_llega_hasta_el_total() {
+        let _candado = bloquear_temporales();
         let (servidor, base, rx) = encender();
         let cuerpo = paquete("H", 3 * TAM_BLOQUE); // 3 MiB y un poco más
         let total = cuerpo.len() as u64;
@@ -757,5 +783,143 @@ mod pruebas { // Solo se compila al correr los tests
         let otro = io::Error::from(io::ErrorKind::PermissionDenied);
         assert_eq!(codigo_de_escritura(&sin_espacio), 507);
         assert_eq!(codigo_de_escritura(&otro), 500);
+    }
+
+    // ---- Rechazos y envíos grandes ----
+
+    #[test]
+    // Ningún tipo de rechazo deja un archivo en la carpeta temporal: ni el "no" de la persona,
+    // ni el tiempo agotado, ni un encabezado inválido, ni un envío demasiado grande
+    fn un_envio_rechazado_no_deja_nada_en_disco() {
+        let _candado = bloquear_temporales();
+        let antes = archivos_temporales();
+
+        // 1. La persona dice que no
+        let (servidor, base, rx) = encender();
+        let interfaz = contestar_solicitud(rx, false);
+        let r = ureq::post(&format!("{base}/mensaje")).send_bytes(&paquete("H", 5000));
+        assert!(matches!(r, Err(ureq::Error::Status(403, _))));
+        interfaz.join().unwrap();
+        servidor.detener();
+
+        // 2. Nadie contesta (rx se queda vivo para que el servidor sí espere)
+        let (servidor, base, _rx) = encender_con(Duration::from_millis(200));
+        let r = ureq::post(&format!("{base}/mensaje")).send_bytes(&paquete("H", 5000));
+        assert!(matches!(r, Err(ureq::Error::Status(403, _))));
+        servidor.detener();
+
+        // 3. Largo de encabezado inválido, y 4. Content-Length mayor al máximo
+        let (servidor, base, _rx) = encender();
+        let r = ureq::post(&format!("{base}/mensaje")).send_bytes(&[0, 0, 0, 0, 1, 2, 3]);
+        assert!(matches!(r, Err(ureq::Error::Status(400, _))));
+        let texto = format!("POST /mensaje HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n", MAX_PAQUETE + 1);
+        assert!(peticion_cruda(&servidor.direccion().unwrap(), &texto).contains(" 413 "));
+        servidor.detener();
+
+        assert_eq!(archivos_temporales(), antes);
+    }
+
+    // Lee los bytes de un paquete sin tenerlos en memoria: primero el prefijo (largo y encabezado)
+    // y después `restante` bytes de relleno, que se inventan sobre la marcha
+    struct Generador {
+        prefijo: Vec<u8>,
+        posicion: usize,
+        restante: u64,
+    }
+
+    impl Read for Generador {
+        fn read(&mut self, destino: &mut [u8]) -> io::Result<usize> {
+            if self.posicion < self.prefijo.len() {
+                let n = (self.prefijo.len() - self.posicion).min(destino.len());
+                destino[..n].copy_from_slice(&self.prefijo[self.posicion..self.posicion + n]);
+                self.posicion += n;
+                return Ok(n);
+            }
+            let n = self.restante.min(destino.len() as u64) as usize;
+            destino[..n].fill(7); // fill llena la porción con el mismo byte
+            self.restante -= n as u64;
+            Ok(n)
+        }
+    }
+
+    // Manejador que solo mide el archivo (el Falso lo leería entero a memoria y arruinaría la medición)
+    struct Medidor {
+        tamano: std::sync::atomic::AtomicU64,
+        ruta: std::sync::Mutex<Option<std::path::PathBuf>>,
+    }
+
+    impl Manejador for Medidor {
+        fn llave_publica(&self) -> (String, String) {
+            (String::new(), String::new())
+        }
+        fn procesar(&self, cuerpo: &Path) -> Acuse {
+            let tamano = std::fs::metadata(cuerpo).unwrap().len();
+            self.tamano.store(tamano, std::sync::atomic::Ordering::SeqCst);
+            *self.ruta.lock().unwrap() = Some(cuerpo.to_path_buf());
+            Acuse { id: "id".into(), sha512_paquete: "hash".into(), ok: true, paso_fallido: None, eventos: vec![], firma: "f".into() }
+        }
+    }
+
+    // Memoria que usa este proceso ahora, en KB, preguntándosela a `ps` (macOS y Linux)
+    #[cfg(unix)]
+    fn memoria_kb() -> u64 {
+        let salida = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&salida.stdout).trim().parse().unwrap()
+    }
+
+    #[test]
+    #[ignore] // Tarda y escribe 2 GB en disco. A mano: cargo test --release --lib recibe_2_gb -- --ignored --nocapture
+    #[cfg(unix)]
+    fn recibe_2_gb_sin_que_crezca_la_memoria() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let _candado = bloquear_temporales();
+        const DOS_GIB: u64 = 2 * 1024 * 1024 * 1024;
+
+        let medidor = Arc::new(Medidor { tamano: AtomicU64::new(0), ruta: Default::default() });
+        let (tx, rx) = channel();
+        let servidor = Servidor::iniciar("127.0.0.1:0", medidor.clone(), tx, Duration::from_secs(10)).unwrap();
+        let url = format!("http://{}/mensaje", servidor.direccion().unwrap());
+        let interfaz = contestar_solicitud(rx, true);
+
+        // Un hilo que mide la memoria cada 50 ms y se queda con el máximo
+        let base_kb = memoria_kb();
+        let terminar = Arc::new(AtomicBool::new(false));
+        let maximo = Arc::new(AtomicU64::new(base_kb));
+        let vigilante = {
+            let (terminar, maximo) = (terminar.clone(), maximo.clone());
+            thread::spawn(move || {
+                while !terminar.load(Ordering::SeqCst) {
+                    maximo.fetch_max(memoria_kb(), Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(50));
+                }
+            })
+        };
+
+        let prefijo = paquete("H", 0); // Solo el largo y el encabezado
+        let total = prefijo.len() as u64 + DOS_GIB;
+        let generador = Generador { prefijo, posicion: 0, restante: DOS_GIB };
+        // Con Content-Length puesto a mano, ureq manda el cuerpo tal cual y no "por partes"
+        let respuesta = ureq::post(&url)
+            .set("Content-Length", &total.to_string())
+            .timeout(Duration::from_secs(600))
+            .send(generador)
+            .unwrap();
+        assert_eq!(respuesta.status(), 200);
+
+        terminar.store(true, Ordering::SeqCst);
+        vigilante.join().unwrap();
+        interfaz.join().unwrap();
+
+        let crecimiento_mb = (maximo.load(Ordering::SeqCst) - base_kb) / 1024;
+        println!("Recibidos {total} bytes; la memoria subió como máximo {crecimiento_mb} MB");
+        assert_eq!(medidor.tamano.load(Ordering::SeqCst), total); // Llegó completo
+        assert!(crecimiento_mb < 150, "la memoria subió {crecimiento_mb} MB");
+        // Y el temporal de 2 GB ya no está
+        let ruta = medidor.ruta.lock().unwrap().clone().unwrap();
+        assert!(!ruta.exists());
+        servidor.detener();
     }
 }

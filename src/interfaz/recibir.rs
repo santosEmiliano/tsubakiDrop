@@ -318,8 +318,6 @@ pub fn mostrar(ui: &mut egui::Ui, pantalla: &mut PantallaRecibir, equipo: &str, 
             if pantalla.camelia.dibujar(ui, lado) {
                 ui.ctx().request_repaint(); // Algo se mueve: Hace falta el siguiente cuadro
             }
-            let (texto, color) = if pantalla.defensa { ("Escudo cerrado", tema::ROSA) } else { ("Escudo abierto", tema::TEXTO_SUAVE) };
-            ui.label(RichText::new(texto).size(13.0).color(color));
         });
         let ui = &mut col[1];
         ui.add_space(30.0);
@@ -336,7 +334,10 @@ fn panel(ui: &mut egui::Ui, p: &PantallaRecibir, equipo: &str, identidad: &Estad
     let (titulo, descripcion) = textos(&p.estado, equipo, p.servidor.is_some());
     piezas::encabezado(ui, &titulo, &descripcion);
     if let Some(e) = &p.error {
-        ui.label(RichText::new(format!("Algo falló: {e}")).color(tema::ROSA));
+        // Los mensajes llegan en minúscula (del hilo, del servidor o de Windows): Se pone mayúscula a la primera letra
+        let mut letras = e.chars();
+        let mensaje: String = letras.next().map(|c| c.to_uppercase().chain(letras).collect()).unwrap_or_default();
+        ui.label(RichText::new(format!("Algo falló: {mensaje}")).color(tema::ROSA));
     }
 
     // Sin llaves todavía no hay receptor
@@ -427,7 +428,7 @@ fn panel(ui: &mut egui::Ui, p: &PantallaRecibir, equipo: &str, identidad: &Estad
             let texto = if p.defensa {
                 "Revisa repetición y firma antes de los pasos de la rúbrica."
             } else {
-                "Apagado: la revisión empieza en el paso 9."
+                "Apagado: La revisión empieza en el paso 9."
             };
             ui.label(RichText::new(texto).size(12.5).color(tema::TEXTO_MEDIO));
         });
@@ -487,7 +488,7 @@ fn textos(estado: &Estado, equipo: &str, encendido: bool) -> (String, String) {
         ),
         Estado::Fallo { clave, .. } => (
             "Mensaje descartado y borrado".into(),
-            format!("Pétalo {clave} marchito: la flor cayó entera y el mensaje se borró."),
+            format!("Pétalo {clave} marchito: La flor cayó entera y el mensaje se borró."),
         ),
     }
 }
@@ -503,7 +504,7 @@ fn huella_sin_verificar(ui: &mut egui::Ui, huella: &str) {
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(14, 12))
         .show(ui, |ui| {
-            let texto = "Sin verificar: estos datos los declara el emisor y se comprueban al validar el paquete.";
+            let texto = "Sin verificar: Estos datos los declara el emisor y se comprueban al validar el paquete.";
             ui.add(egui::Label::new(RichText::new(texto).size(13.0).color(tema::DORADO_CLARO)).wrap());
         });
     ui.add_space(6.0);
@@ -617,7 +618,7 @@ fn panel_demo(ui: &mut egui::Ui, elegido: Escenario) -> Option<Accion> {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             // CollapsingHeader se abre y se cierra con la flechita, egui recuerda si está abierto
-            egui::CollapsingHeader::new(tema::fuerte("Solo para la demo: qué altera el atacante", 14.0).color(tema::TEXTO))
+            egui::CollapsingHeader::new(tema::fuerte("Solo para la demo: Qué altera el atacante", 14.0).color(tema::TEXTO))
                 .default_open(true)
                 .show(ui, |ui| {
                     // horizontal_wrapped baja los chips de renglón si no caben

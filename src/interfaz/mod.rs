@@ -8,6 +8,7 @@
 pub mod bitacora; // Pantalla Bitácora
 pub mod camelia; // La flor de la pantalla Recibir y el escudo del modo defensa
 pub mod cercanos; // Equipos que se anuncian en la red
+pub mod emparejar; // Emparejamiento del emisor: habla con el receptor en otro hilo
 pub mod enviar; // Pantalla Enviar
 pub mod envio; // Envío en curso: cifra en otro hilo
 pub mod identidad; // Carga de las llaves RSA en otro hilo

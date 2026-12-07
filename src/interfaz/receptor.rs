@@ -80,6 +80,7 @@ pub enum Orden {
     Simular(Escenario), // La demostración: Armar un envío alterado así
     Registro { aprobar: bool }, // La respuesta de la persona al registro pendiente
     Responder(bool), // La respuesta de la persona al «¿Aceptar envío?»
+    Emparejamiento { aprobar: bool }, // La persona dijo si el código coincide
     Encender { direccion: String, anuncio: Option<String> }, // Enciende el servidor, con nombre, también se anuncia
     Apagar, // Apaga el servidor y deja de anunciarse
     Red(AvisoServidor), // Algo que contó el servidor (lo trae el hilo puente)
@@ -95,6 +96,9 @@ pub enum Aviso {
     Avance(Avance), // Un paso de procesar o el avance en bytes
     Terminado { acuse: Acuse, ruta: Option<PathBuf> }, // Terminó: El acuse firmado y dónde quedó el archivo
     Error(String), // Algo falló fuera de las validaciones (llaves, disco, la demo)
+    Codigo { ip: String, huella: String, codigo: String }, // Un emisor se empareja: Este es el código a dictarle
+    ConfirmarCodigo { ip: String, huella: String, codigo: String }, // Ya lo tecleó: La persona confirma o rechaza
+    Emparejado { huella: String }, // Su llave quedó aprobada
 }
 
 /// El lado de la ventana: Por aquí manda órdenes y recoge avisos.
@@ -152,6 +156,7 @@ struct Hilo {
     servidor: Option<(Servidor, Arc<AtomicBool>)>, // El servidor encendido y la bandera que detiene el anuncio
     respuesta: Option<Sender<bool>>, // Por aquí se contesta el «¿Aceptar envío?» de un envío por la red
     rechazado: bool, // La persona rechazó un envío por la red: El error que avisa el servidor ya se sabe
+    emparejamiento: Option<(String, RsaPublicKey, Sender<bool>)>, // Huella, llave y por dónde contestar al servidor
 }
 
 // El cuerpo del hilo: Atiende órdenes hasta que se cierre la ventana.
@@ -186,6 +191,7 @@ fn trabajar(
         servidor: None,
         respuesta: None,
         rechazado: false,
+        emparejamiento: None,
     };
     hilo.avisar(Aviso::Listo);
 
@@ -209,6 +215,7 @@ impl Hilo {
             Orden::Simular(escenario) => self.simular(escenario),
             Orden::Registro { aprobar } => self.resolver_registro(aprobar),
             Orden::Responder(aceptar) => self.responder(aceptar),
+            Orden::Emparejamiento { aprobar } => self.resolver_emparejamiento(aprobar),
             Orden::Encender { direccion, anuncio } => self.encender(&direccion, anuncio),
             Orden::Apagar => self.apagar(),
             Orden::Red(aviso) => self.de_la_red(aviso),
@@ -294,9 +301,21 @@ impl Hilo {
                 Err(e) => self.avisar(Aviso::Error(format!("llegó un registro con una llave que no se puede leer: {e}"))),
             },
             AvisoServidor::Recibiendo { hechos, total } => self.avisar(Aviso::Avance(Avance::Bytes { hechos, total })),
-            AvisoServidor::Emparejando { .. } => {} // Pendiente: mostrar el código de emparejamiento (issue #12)
-            AvisoServidor::ConfirmarEmparejamiento { .. } => {} // Pendiente: al ignorarlo, el servidor lo rechaza
+            // La huella se calcula aquí, a partir de la llave que mandó el emisor, no se cree la que él diga
+            AvisoServidor::Emparejando { ip, pem_emisor, codigo } => match leer_llave(&pem_emisor) {
+                Ok((huella, _)) => self.avisar(Aviso::Codigo { ip, huella, codigo }),
+                Err(e) => self.avisar(Aviso::Error(e)),
+            },
+            // Si la llave no se puede leer, `responder` se suelta sin contestar y el servidor rechaza
+            AvisoServidor::ConfirmarEmparejamiento { ip, pem_emisor, codigo, responder } => match leer_llave(&pem_emisor) {
+                Ok((huella, publica)) => {
+                    self.emparejamiento = Some((huella.clone(), publica, responder));
+                    self.avisar(Aviso::ConfirmarCodigo { ip, huella, codigo });
+                }
+                Err(e) => self.avisar(Aviso::Error(e)),
+            },
             AvisoServidor::Error(motivo) => {
+                self.emparejamiento = None; // Si se esperaba una confirmación, el servidor ya la dio por perdida
                 self.respuesta = None; // Si había una solicitud esperando, el servidor ya la rechazó
                 // Si la persona acaba de rechazar, el aviso "envío rechazado por la persona" no es un error
                 if !std::mem::take(&mut self.rechazado) {
@@ -304,6 +323,24 @@ impl Hilo {
                 }
             }
         }
+    }
+
+    // La persona dijo si el código coincide. La llave se aprueba solo si el servidor todavía estaba esperando:
+    // send falla cuando ya se le acabó el tiempo, y entonces el emisor cree que no se emparejó
+    fn resolver_emparejamiento(&mut self, aprobar: bool) {
+        let Some((huella, publica, responder)) = self.emparejamiento.take() else {
+            return self.avisar(Aviso::Error("el emparejamiento venció, hay que empezar de nuevo".to_string()));
+        };
+        if !aprobar {
+            self.rechazado = true; // El error que mandará el servidor es por este «no»: Ya se sabe
+            let _ = responder.send(false);
+            return;
+        }
+        if responder.send(true).is_err() {
+            return self.avisar(Aviso::Error("el emparejamiento venció, hay que empezar de nuevo".to_string()));
+        }
+        self.ctx.emisores.insert(huella.clone(), publica); // Igual que al aprobar un registro
+        self.avisar(Aviso::Emparejado { huella });
     }
 
     // La demo: Si el emisor no está aprobado, primero pide registrarse, si no, arma el envío
@@ -503,6 +540,12 @@ fn guardar_paquete(ruta: &Path, encabezado: &Encabezado, bloques: &[u8]) -> Resu
     bytes.extend_from_slice(&json);
     bytes.extend_from_slice(bloques);
     fs::write(ruta, bytes).map_err(|e| e.to_string())
+}
+
+// Convierte el PEM que llegó por la red en (huella, llave pública)
+fn leer_llave(pem: &str) -> Result<(String, RsaPublicKey), String> {
+    let publica = rsa_llaves::publica_desde_pem(pem).map_err(|e| format!("llegó una llave que no se puede leer: {e}"))?;
+    Ok((rsa_llaves::huella(&publica), publica))
 }
 
 #[cfg(test)] // Las pruebas solo se compilan al correr cargo test

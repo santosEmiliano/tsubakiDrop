@@ -1,4 +1,4 @@
-//! Pruebas de `acuse.rs`: firma y verificación del acuse.
+//! Pruebas de `acuse.rs`: Firma y verificación del acuse.
 
 use super::*; // Trae todo lo de acuse.rs, también lo privado
 use crate::cripto::rsa_llaves::Identidad; // Par de llaves del receptor
@@ -35,7 +35,7 @@ fn la_firma_se_comprueba_con_la_publica() {
 }
 
 #[test]
-// Firmar solo llena la firma: los demás campos quedan igual
+// Firmar solo llena la firma: Los demás campos quedan igual
 fn firmar_no_cambia_lo_demas() {
     let mut acuse = acuse_de_prueba();
     firmar(&mut acuse, &receptor().privada).unwrap();
@@ -59,8 +59,8 @@ fn un_acuse_intacto_pasa() {
 #[test]
 // Cambiar cualquier campo después de firmar rompe la firma. Es lo que haría alguien en medio
 fn un_acuse_modificado_no_pasa() {
-    type Cambio = fn(&mut Acuse); // Alias: una función que modifica el acuse
-    // Cada caso: nombre y el cambio que se le hace al acuse
+    type Cambio = fn(&mut Acuse); // Alias: Una función que modifica el acuse
+    // Cada caso: Nombre y el cambio que se le hace al acuse
     let casos: [(&str, Cambio); 6] = [
         ("ok", |a| a.ok = true), // Un fallo convertido en "todo llegó bien"
         ("paso_fallido", |a| a.paso_fallido = None),

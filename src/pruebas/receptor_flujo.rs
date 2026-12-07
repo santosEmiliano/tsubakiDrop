@@ -1,4 +1,4 @@
-//! Pruebas de `receptor_flujo.rs`: formato, pasos A, B y 9 a 13, guardado y acuse firmado.
+//! Pruebas de `receptor_flujo.rs`: Formato, pasos A, B y 9 a 13, guardado y acuse firmado.
 
 use super::*; // Trae todo lo de receptor_flujo.rs, también lo privado
 
@@ -34,7 +34,7 @@ fn protege_los_nombres_reservados() {
     assert_eq!(nombre_seguro("NUL"), "_NUL");
     assert_eq!(nombre_seguro("com1.tar.gz"), "_com1.tar.gz");
     assert_eq!(nombre_seguro("Lpt9 .log"), "_Lpt9 .log");
-    assert_eq!(nombre_seguro("consola.txt"), "consola.txt"); // Solo empieza parecido: no es reservado
+    assert_eq!(nombre_seguro("consola.txt"), "consola.txt"); // Solo empieza parecido: No es reservado
 }
 
 #[test]
@@ -54,7 +54,7 @@ fn recorta_conservando_la_extension() {
 }
 
 #[test]
-// Una "extensión" muy larga no es extensión: se recorta todo parejo
+// Una "extensión" muy larga no es extensión: Se recorta todo parejo
 fn una_extension_larga_se_recorta_parejo() {
     let largo = format!("nombre.{}", "x".repeat(300));
     assert_eq!(nombre_seguro(&largo).chars().count(), MAX_NOMBRE);
@@ -113,7 +113,7 @@ fn encabezado_ejemplo() -> Encabezado {
     }
 }
 
-// Arma un paquete: largo del JSON, el JSON y `bloques` bytes de relleno
+// Arma un paquete: Largo del JSON, el JSON y `bloques` bytes de relleno
 fn paquete(json: &[u8], bloques: usize) -> Vec<u8> {
     let mut bytes = (json.len() as u32).to_be_bytes().to_vec();
     bytes.extend_from_slice(json);
@@ -189,7 +189,7 @@ fn rechaza_un_paquete_sin_contenido() {
 }
 
 #[test]
-// Basura al azar nunca hace que el programa truene: siempre es un error de formato
+// Basura al azar nunca hace que el programa truene: Siempre es un error de formato
 fn la_basura_da_error_y_no_truena() {
     for tam in [1usize, 4, 5, 100, 4096, 70_000] {
         let basura: Vec<u8> = (0..tam).map(|_| rand::random::<u8>()).collect();
@@ -219,7 +219,7 @@ fn paquete_real(contenido: &Contenido, para: &RsaPublicKey) -> PathBuf {
     paquete_de(&llaves().0, contenido, para)
 }
 
-// Arma un paquete real firmado por quien se indique; sirve para armar el de un atacante
+// Arma un paquete real firmado por quien se indique, sirve para armar el de un atacante
 fn paquete_de(emisor: &Identidad, contenido: &Contenido, para: &RsaPublicKey) -> PathBuf {
     let destino = std::env::temp_dir().join(format!("tsubakidrop-real-{}.paquete", uuid::Uuid::new_v4()));
     armar_paquete(contenido, para, emisor, &destino, &mut |_| {}).expect("el emisor no pudo armar el paquete");
@@ -303,7 +303,7 @@ fn una_contrasena_que_no_es_base64_falla_en_el_9() {
 }
 
 #[test]
-// Un paquete cerrado para otro equipo pasa Blake2, pero no se puede abrir: falla en el 10
+// Un paquete cerrado para otro equipo pasa Blake2, pero no se puede abrir: Falla en el 10
 fn un_paquete_para_otro_equipo_falla_en_el_10() {
     let ruta = paquete_real(&Contenido::Texto("no es para ti".into()), &llaves().2.publica);
     let r = validar_9_a_11(&ruta, &llaves().1.privada);
@@ -379,7 +379,7 @@ fn contexto() -> ContextoReceptor {
     }
 }
 
-// Los nombres de lo que quedó en una carpeta, ordenados; vacío si la carpeta no existe
+// Los nombres de lo que quedó en una carpeta, ordenados, vacío si la carpeta no existe
 fn archivos_en(dir: &Path) -> Vec<String> {
     let mut nombres: Vec<String> = fs::read_dir(dir)
         .map(|lista| lista.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect())
@@ -405,7 +405,7 @@ fn un_mensaje_de_texto_se_guarda_con_id_y_fecha() {
     let (resultado, avisos) = procesar_con_avisos(&ruta, &mut ctx);
 
     let esperado = format!("mensaje-{}-20261207-183005.txt", id_corto(&id));
-    assert_eq!(archivos_en(&ctx.dir_recibidos), vec![esperado.clone()]); // Solo él: ni temporales ni sobras
+    assert_eq!(archivos_en(&ctx.dir_recibidos), vec![esperado.clone()]); // Solo él: Ni temporales ni sobras
     let guardado = resultado.ruta_guardada.expect("debió guardarse");
     assert_eq!(fs::read_to_string(&guardado).unwrap(), "hola desde el emisor");
     assert!(!ruta.exists(), "el paquete cifrado debió borrarse");
@@ -488,7 +488,7 @@ fn alterar_el_sha384_es_una_vulneracion() {
 
 #[test]
 // Si alguien altera el cifrado y recalcula el SHA-512, pasa el 11 pero GCM lo detecta en el 12.
-// Así se ve por qué hace falta el modo defensa: con la firma, este cambio se atraparía antes
+// Así se ve por qué hace falta el modo defensa: Con la firma, este cambio se atraparía antes
 fn alterar_el_cifrado_y_recalcular_el_sha512_falla_en_el_12() {
     let mut ctx = contexto();
     let ruta = paquete_para_receptor();
@@ -504,7 +504,7 @@ fn alterar_el_cifrado_y_recalcular_el_sha512_falla_en_el_12() {
 }
 
 #[test]
-// Basura en lugar de paquete: acuse de fallo en "Formato", sin id, y el archivo se borra
+// Basura en lugar de paquete: Acuse de fallo en "Formato", sin id, y el archivo se borra
 fn la_basura_da_un_acuse_de_formato() {
     let mut ctx = contexto();
     let basura: Vec<u8> = (0..5000).map(|_| rand::random::<u8>()).collect();
@@ -522,7 +522,7 @@ fn la_basura_da_un_acuse_de_formato() {
 }
 
 #[test]
-// El nombre que trae el mensaje se limpia antes de guardar: nunca sale de la carpeta
+// El nombre que trae el mensaje se limpia antes de guardar: Nunca sale de la carpeta
 fn guardar_limpia_el_nombre() {
     let dir = std::env::temp_dir().join(format!("tsubakidrop-recibidos-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&dir).unwrap();
@@ -584,7 +584,7 @@ fn paquete_de_varios_bloques() -> PathBuf {
     let original = carpeta.join("video.mp4");
     fs::write(&original, vec![9u8; 7 * TAM_BLOQUE / 2]).unwrap();
     let ruta = paquete_real(&Contenido::Archivo(original), &llaves().1.publica);
-    let _ = fs::remove_dir_all(&carpeta); // El paquete ya trae el contenido cifrado: el original sobra
+    let _ = fs::remove_dir_all(&carpeta); // El paquete ya trae el contenido cifrado: El original sobra
     ruta
 }
 
@@ -592,7 +592,7 @@ fn paquete_de_varios_bloques() -> PathBuf {
 // Cada forma de alterar el paquete falla en su paso y no deja nada en el disco:
 // ni el cifrado, ni un descifrado a medias, ni el archivo en recibidos
 fn ningun_fallo_deja_archivos() {
-    // Cada caso: qué se alteró, el paquete ya alterado y el paso donde debe fallar
+    // Cada caso: Qué se alteró, el paquete ya alterado y el paso donde debe fallar
     let casos: Vec<(&str, PathBuf, &str)> = vec![
         ("basura en lugar de paquete", temporal(&[7u8; 300]), "Formato"),
         ("contraseña cifrada alterada", {
@@ -610,7 +610,7 @@ fn ningun_fallo_deja_archivos() {
             alterar_bloque(&r, 0);
             r
         }, "11 SHA-512"),
-        // El byte alterado está en el tercer bloque: cuando GCM lo detecta, los dos primeros
+        // El byte alterado está en el tercer bloque: Cuando GCM lo detecta, los dos primeros
         // ya se escribieron en el temporal. Es el caso que advierte el comentario de camellia_gcm.rs
         ("tercer bloque alterado con el SHA-512 recalculado", {
             let r = paquete_de_varios_bloques();
@@ -627,7 +627,7 @@ fn ningun_fallo_deja_archivos() {
 
     for (caso, ruta, paso_esperado) in casos {
         let mut ctx = contexto();
-        // Un archivo que ya estaba en recibidos antes del envío: un fallo no debe tocarlo
+        // Un archivo que ya estaba en recibidos antes del envío: Un fallo no debe tocarlo
         fs::create_dir_all(&ctx.dir_recibidos).unwrap();
         fs::write(ctx.dir_recibidos.join("de antes.txt"), "no me borres").unwrap();
 
@@ -658,8 +658,8 @@ fn ningun_fallo_deja_archivos() {
 }
 
 #[test]
-// Con el modo defensa apagado, un paquete reenviado pasa otra vez: los pasos 9 a 13 no detectan repeticiones.
-// Esta prueba deja claro qué cubre el #6; el #7 agrega la contraparte con el modo encendido
+// Con el modo defensa apagado, un paquete reenviado pasa otra vez: Los pasos 9 a 13 no detectan repeticiones.
+// Esta prueba deja claro qué cubre el #6, el #7 agrega la contraparte con el modo encendido
 fn sin_modo_defensa_una_repeticion_no_se_detecta() {
     let mut ctx = contexto();
     let ruta = paquete_para_receptor();
@@ -674,14 +674,14 @@ fn sin_modo_defensa_una_repeticion_no_se_detecta() {
     let _ = fs::remove_dir_all(&ctx.dir_recibidos);
 }
 
-// ---------- Modo defensa: paso A ----------
+// ---------- Modo defensa: Paso A ----------
 
 // Un receptor con el modo defensa encendido que ya aprobó al emisor de las pruebas
 fn contexto_defensa() -> ContextoReceptor {
     let mut ctx = contexto();
     ctx.modo_defensa = true;
     let emisor = &llaves().0;
-    // insert agrega al diccionario: huella → llave pública, como quedaría después del registro
+    // insert agrega al diccionario: Huella → llave pública, como quedaría después del registro
     ctx.emisores.insert(rsa_llaves::huella(&emisor.publica), emisor.publica.clone());
     ctx
 }
@@ -781,7 +781,7 @@ fn una_fecha_invalida_falla_en_a() {
 // Un paquete que falla en cualquier paso no se anota como visto
 fn un_paquete_que_falla_no_se_anota_como_visto() {
     let mut ctx = contexto_defensa();
-    // Un paquete legítimo pero cerrado para otro equipo: pasa A, y falla en el 10 sin haber sido alterado
+    // Un paquete legítimo pero cerrado para otro equipo: Pasa A, y falla en el 10 sin haber sido alterado
     let ruta = paquete_real(&Contenido::Texto("no es para ti".into()), &llaves().2.publica);
 
     let resultado = procesar_minutos_despues(&ruta, &mut ctx, 1);
@@ -791,7 +791,7 @@ fn un_paquete_que_falla_no_se_anota_como_visto() {
     let _ = fs::remove_dir_all(&ctx.dir_recibidos);
 }
 
-// ---------- Modo defensa: paso B ----------
+// ---------- Modo defensa: Paso B ----------
 
 #[test]
 // Con el emisor aprobado y la firma intacta, B pasa justo después de A
@@ -811,7 +811,7 @@ fn una_firma_valida_pasa_b() {
 // Un emisor que este equipo nunca aprobó falla en B, aunque su paquete esté perfecto
 fn un_emisor_no_aprobado_falla_en_b() {
     let mut ctx = contexto_defensa();
-    ctx.emisores.clear(); // clear vacía el diccionario: nadie está aprobado
+    ctx.emisores.clear(); // clear vacía el diccionario: Nadie está aprobado
     let ruta = paquete_para_receptor();
 
     let resultado = procesar_minutos_despues(&ruta, &mut ctx, 1);
@@ -864,10 +864,10 @@ fn cambiar_un_campo_firmado_falla_en_b() {
     let _ = fs::remove_dir_all(&sin_defensa.dir_recibidos);
 }
 
-// ---------- Suplantación: por qué existe el modo defensa ----------
+// ---------- Suplantación: Por qué existe el modo defensa ----------
 
 #[test]
-// Un atacante arma un paquete COMPLETO con su propio contenido: su propia llave de Camellia,
+// Un atacante arma un paquete COMPLETO con su propio contenido: Su propia llave de Camellia,
 // cerrada con la llave pública del receptor (que es pública), y los tres hashes bien calculados.
 // Sin modo defensa, el receptor lo acepta como bueno. Con el modo encendido, falla en B
 fn una_suplantacion_pasa_sin_defensa_y_falla_con_defensa() {
@@ -877,14 +877,14 @@ fn una_suplantacion_pasa_sin_defensa_y_falla_con_defensa() {
     let copia = ruta.with_extension("copia");
     fs::copy(&ruta, &copia).unwrap();
 
-    // Sin modo defensa: pasa del 9 al 13 y el mensaje del atacante queda guardado
+    // Sin modo defensa: Pasa del 9 al 13 y el mensaje del atacante queda guardado
     let mut sin_defensa = contexto();
     let resultado = procesar_minutos_despues(&ruta, &mut sin_defensa, 1);
     assert!(resultado.acuse.ok, "sin defensa la suplantación pasa");
     let guardado = resultado.ruta_guardada.unwrap();
     assert_eq!(fs::read_to_string(&guardado).unwrap(), "deposita a la cuenta 0000 del atacante");
 
-    // Con modo defensa: falla en B, antes de abrir nada, y no se guarda
+    // Con modo defensa: Falla en B, antes de abrir nada, y no se guarda
     let mut con_defensa = contexto_defensa();
     let resultado = procesar_minutos_despues(&copia, &mut con_defensa, 1);
     assert_eq!(resultado.acuse.paso_fallido.as_deref(), Some("B Firma"));
@@ -895,7 +895,7 @@ fn una_suplantacion_pasa_sin_defensa_y_falla_con_defensa() {
 }
 
 #[test]
-// El atacante se hace pasar por el emisor real: pone su huella en el encabezado y vuelve a firmar
+// El atacante se hace pasar por el emisor real: Pone su huella en el encabezado y vuelve a firmar
 // con su propia llave. B verifica con la llave registrada del emisor real, y no cuadra
 fn una_suplantacion_con_la_huella_del_emisor_real_falla_en_b() {
     let atacante = &llaves().2;
@@ -904,7 +904,7 @@ fn una_suplantacion_con_la_huella_del_emisor_real_falla_en_b() {
     alterar_encabezado(&ruta, |e| {
         e.huella_emisor = huella_real; // Se presenta como el emisor aprobado
         let firma = rsa_llaves::firmar_pss(&atacante.privada, &e.bytes_para_firmar()).unwrap();
-        e.firma = STANDARD.encode(firma); // Y firma todo de nuevo, con lo único que tiene: su llave
+        e.firma = STANDARD.encode(firma); // Y firma todo de nuevo, con lo único que tiene: Su llave
     });
 
     let mut ctx = contexto_defensa();
@@ -948,7 +948,7 @@ fn sin_firma_da_error_y_no_deja_nada() {
 }
 
 #[test]
-// Lo visto se anota en procesar, después de firmar: un paquete correcto queda anotado,
+// Lo visto se anota en procesar, después de firmar: Un paquete correcto queda anotado,
 // y su acuse ya va firmado en el momento en que se anota
 fn lo_visto_se_anota_despues_de_firmar() {
     let mut ctx = contexto();

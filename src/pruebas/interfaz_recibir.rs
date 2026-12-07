@@ -1,9 +1,9 @@
-//! Pruebas de `interfaz/recibir.rs`: cómo cambian los pétalos y la lista con los avisos del hilo.
+//! Pruebas de `interfaz/recibir.rs`: Cómo cambian los pétalos y la lista con los avisos del hilo.
 
 use super::*; // Trae todo lo de interfaz/recibir.rs, también lo privado
 use tsubakidrop::acuse::Acuse; // El acuse que llega en Terminado
 
-// Un acuse de mentira: aquí solo importa si pasó y en qué paso falló
+// Un acuse de mentira: Aquí solo importa si pasó y en qué paso falló
 fn acuse(ok: bool, paso_fallido: Option<&str>) -> Acuse {
     Acuse { id: String::new(), sha512_paquete: String::new(), ok, paso_fallido: paso_fallido.map(String::from), eventos: Vec::new(), firma: String::new() }
 }

@@ -1,4 +1,4 @@
-//! Pantalla Recibir: la camelia a la izquierda y, a la derecha, lo que pasa con cada envío
+//! Pantalla Recibir: La camelia a la izquierda y, a la derecha, lo que pasa con cada envío
 //! (la solicitud, las validaciones paso por paso y cómo terminó).
 //!
 //! Los avisos del hilo se guardan en una cola y se sueltan con pausa: `procesar` termina en
@@ -11,7 +11,7 @@ use super::identidad::EstadoIdentidad; // Las llaves que carga la pantalla Llave
 use super::receptor::{self, Aviso, Escenario, Orden, Receptor}; // El hilo del receptor
 use super::{piezas, tema}; // Piezas compartidas y colores
 use eframe::egui::{self, vec2, Color32, CornerRadius, Frame, Margin, RichText, Sense, Stroke};
-use std::collections::VecDeque; // Cola: se mete por atrás y se saca por adelante
+use std::collections::VecDeque; // Cola: Se mete por atrás y se saca por adelante
 use std::path::PathBuf; // Ruta del archivo recibido
 use std::time::Duration; // Para pedir el siguiente cuadro más tarde
 use tsubakidrop::cripto::rsa_llaves::Identidad; // Para darle al hilo su copia de las llaves
@@ -54,7 +54,7 @@ enum Fila {
     EnCurso, // Le toca ahora
     Paso, // Salió bien
     Fallo, // Aquí falló
-    SinSenal, // Venía después del que falló: ya no corrió
+    SinSenal, // Venía después del que falló: Ya no corrió
 }
 
 /// Lo que pidió la persona en este cuadro. Se aplica al final, cuando ya no se está leyendo la pantalla.
@@ -64,13 +64,13 @@ enum Accion {
     Simular, // "Simular envío entrante"
     Registro(bool), // Aprobó o rechazó el registro
     Responder(bool), // Aceptó o rechazó el envío
-    Terminar, // "Listo": de vuelta al reposo
+    Terminar, // "Listo": De vuelta al reposo
     Servidor(bool), // "Encender servidor" o "Apagar servidor"
 }
 
 /// Lo que la pantalla Recibir recuerda entre un cuadro y el siguiente.
 pub struct PantallaRecibir {
-    receptor: Option<Receptor>, // El hilo; None hasta que Llaves termine de cargar la identidad
+    receptor: Option<Receptor>, // El hilo, None hasta que Llaves termine de cargar la identidad
     camelia: Camelia, // La flor y el escudo
     estado: Estado, // En qué va
     defensa: bool, // Si el modo defensa está encendido
@@ -82,9 +82,9 @@ pub struct PantallaRecibir {
     caer_en: Option<f64>, // Segundo en que la flor empieza a caer
     bytes: Option<(u64, u64)>, // Avance en bytes del paso que lee el contenido
     error: Option<String>, // Un error fuera de las validaciones (disco, la demo)
-    servidor: Option<String>, // Dónde escucha el servidor; None si está apagado
+    servidor: Option<String>, // Dónde escucha el servidor, None si está apagado
     equipo: String, // Nombre con el que este equipo se anuncia en la red
-    pub bitacora: Vec<Linea>, // Cada paso de cada envío; la lee la pantalla Bitácora
+    pub bitacora: Vec<Linea>, // Cada paso de cada envío, la lee la pantalla Bitácora
 }
 
 // Default a mano: Camelia no tiene Default, se crea con nueva()
@@ -111,12 +111,12 @@ impl Default for PantallaRecibir {
 }
 
 impl PantallaRecibir {
-    /// Se llama en cada cuadro, se vea o no la pantalla: arranca el hilo y suelta los avisos.
+    /// Se llama en cada cuadro, se vea o no la pantalla: Arranca el hilo y suelta los avisos.
     pub fn revisar(&mut self, ctx: &egui::Context, identidad: &EstadoIdentidad, equipo: &str) {
         // El hilo arranca en cuanto Llaves termina de cargar la identidad, para usar la misma huella
         if self.receptor.is_none() {
             if let EstadoIdentidad::Lista { identidad, .. } = identidad {
-                // El hilo necesita sus propias llaves; RsaPrivateKey sí se puede clonar
+                // El hilo necesita sus propias llaves, RsaPrivateKey sí se puede clonar
                 let copia = Identidad { privada: identidad.privada.clone(), publica: identidad.publica.clone() };
                 let (datos, recibidos) = receptor::carpetas();
                 self.receptor = Some(Receptor::iniciar(copia, datos, recibidos, ctx.clone()));
@@ -149,7 +149,7 @@ impl PantallaRecibir {
         while let Some(aviso) = self.cola.pop_front() {
             let espera = matches!(aviso, Aviso::Avance(Avance::Paso(_)) | Aviso::Terminado { .. });
             if espera && ahora < self.siguiente {
-                self.cola.push_front(aviso); // Todavía no: regresa a su lugar
+                self.cola.push_front(aviso); // Todavía no: Regresa a su lugar
                 ctx.request_repaint_after(Duration::from_secs_f64(self.siguiente - ahora));
                 break;
             }
@@ -162,7 +162,7 @@ impl PantallaRecibir {
         match aviso {
             Aviso::Listo => {}
             Aviso::Servidor(direccion) => self.servidor = direccion,
-            // Por la red puede llegar algo mientras se ve el final del envío anterior: primero se levanta la flor
+            // Por la red puede llegar algo mientras se ve el final del envío anterior: Primero se levanta la flor
             Aviso::RegistroPendiente { huella } => {
                 self.reposo(ahora);
                 self.estado = Estado::Registro { huella };
@@ -178,7 +178,7 @@ impl PantallaRecibir {
                     let pasos = self.filas.iter().filter(|f| **f == Fila::Paso).count(); // 5 o 7, según el modo
                     self.estado = Estado::Listo { ruta, pasos };
                 } else {
-                    // take() saca el valor y deja None; siempre llega antes el aviso del paso que falló
+                    // take() saca el valor y deja None, siempre llega antes el aviso del paso que falló
                     let (clave, detalle) = self.fallo.take().unwrap_or_else(|| (acuse.paso_fallido.unwrap_or_default(), String::new()));
                     self.estado = Estado::Fallo { clave, detalle };
                 }
@@ -190,7 +190,7 @@ impl PantallaRecibir {
         }
     }
 
-    // Un paso terminó: llena su pétalo y late el siguiente, o lo marchita y deja caer la flor
+    // Un paso terminó: Llena su pétalo y late el siguiente, o lo marchita y deja caer la flor
     fn paso(&mut self, evento: Evento, ahora: f64) {
         // position da el índice del paso en la lista, o None si no es uno de los 7 (el formato)
         let indice = PASOS_RECEPTOR.iter().position(|p| *p == evento.paso);
@@ -216,14 +216,14 @@ impl PantallaRecibir {
                 }
                 self.caer_en = Some(ahora + 0.5); // Primero se ve el pétalo marchito, luego cae
             }
-            None => self.camelia.caer(ahora), // Falló antes de los pasos: cae de una vez
+            None => self.camelia.caer(ahora), // Falló antes de los pasos: Cae de una vez
         }
         let clave = evento.paso.split_whitespace().next().unwrap_or("").to_string(); // "9 Blake2" → "9"
         self.fallo = Some((clave, evento.detalle));
         self.siguiente = ahora + PAUSA_FALLO;
     }
 
-    // De vuelta a esperar envíos: la flor se levanta y se llena otra vez
+    // De vuelta a esperar envíos: La flor se levanta y se llena otra vez
     fn reposo(&mut self, ahora: f64) {
         self.estado = Estado::Reposo;
         self.camelia.levantar();
@@ -240,7 +240,7 @@ impl PantallaRecibir {
         if i < 2 && !self.defensa { Petalo::Dormido } else { Petalo::Lleno }
     }
 
-    // La persona aceptó el envío: todo en espera y late el primer paso que corre
+    // La persona aceptó el envío: Todo en espera y late el primer paso que corre
     fn aceptar(&mut self, ip: String, tamano: u64, ahora: f64) {
         self.ordenar(Orden::Responder(true));
         for i in 0..self.filas.len() {
@@ -257,7 +257,7 @@ impl PantallaRecibir {
         self.estado = Estado::Validando { ip, tamano };
     }
 
-    // La orden de encender: en todas las tarjetas de red (0.0.0.0), en el puerto del contrato, y anunciándose
+    // La orden de encender: En todas las tarjetas de red (0.0.0.0), en el puerto del contrato, y anunciándose
     fn encender(&self) -> Orden {
         Orden::Encender { direccion: format!("0.0.0.0:{PUERTO_SERVIDOR}"), anuncio: Some(self.equipo.clone()) }
     }
@@ -291,7 +291,7 @@ impl PantallaRecibir {
                 self.estado = Estado::Armando; // Después del registro, la demo arma el envío
             }
             Accion::Responder(true) => {
-                // Los datos de la solicitud se sacan del estado; mem::replace deja Reposo en su lugar
+                // Los datos de la solicitud se sacan del estado, mem::replace deja Reposo en su lugar
                 if let Estado::Solicitud { ip, tamano, .. } = std::mem::replace(&mut self.estado, Estado::Reposo) {
                     self.aceptar(ip, tamano, ahora);
                 }
@@ -307,7 +307,7 @@ impl PantallaRecibir {
     }
 }
 
-/// Dibuja la pantalla: la flor a la izquierda y el panel a la derecha.
+/// Dibuja la pantalla: La flor a la izquierda y el panel a la derecha.
 pub fn mostrar(ui: &mut egui::Ui, pantalla: &mut PantallaRecibir, equipo: &str, identidad: &EstadoIdentidad) {
     let ahora = ui.input(|i| i.time);
     let mut accion = None;
@@ -316,7 +316,7 @@ pub fn mostrar(ui: &mut egui::Ui, pantalla: &mut PantallaRecibir, equipo: &str, 
         col[0].vertical_centered(|ui| {
             let lado = ui.available_width().min(500.0); // La flor llena su columna, hasta 500
             if pantalla.camelia.dibujar(ui, lado) {
-                ui.ctx().request_repaint(); // Algo se mueve: hace falta el siguiente cuadro
+                ui.ctx().request_repaint(); // Algo se mueve: Hace falta el siguiente cuadro
             }
             let (texto, color) = if pantalla.defensa { ("Escudo cerrado", tema::ROSA) } else { ("Escudo abierto", tema::TEXTO_SUAVE) };
             ui.label(RichText::new(texto).size(13.0).color(color));
@@ -416,7 +416,7 @@ fn panel(ui: &mut egui::Ui, p: &PantallaRecibir, equipo: &str, identidad: &Estad
     }
     ui.add_space(10.0);
 
-    // El interruptor solo se mueve en reposo: a media validación cambiaría las reglas
+    // El interruptor solo se mueve en reposo: A media validación cambiaría las reglas
     let activo = matches!(p.estado, Estado::Reposo);
     ui.horizontal(|ui| {
         if interruptor(ui, p.defensa, activo).clicked() {
@@ -509,7 +509,7 @@ fn huella_sin_verificar(ui: &mut egui::Ui, huella: &str) {
     ui.add_space(6.0);
 }
 
-// Las siete filas: punto, clave, nombre y cómo va
+// Las siete filas: Punto, clave, nombre y cómo va
 fn lista_pasos(ui: &mut egui::Ui, filas: &[Fila; 7]) {
     for (i, fila) in filas.iter().enumerate() {
         if i > 0 {
@@ -529,7 +529,7 @@ fn lista_pasos(ui: &mut egui::Ui, filas: &[Fila; 7]) {
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(9.0, 9.0), Sense::hover()); // Lugar para el punto
             ui.painter().circle_filled(rect.center(), 4.5, punto);
-            ui.add_sized([26.0, 18.0], egui::Label::new(tema::mono(clave, 13.0).color(color_clave))); // Ancho fijo: alinea los nombres
+            ui.add_sized([26.0, 18.0], egui::Label::new(tema::mono(clave, 13.0).color(color_clave))); // Ancho fijo: Alinea los nombres
             ui.label(RichText::new(NOMBRES[i]).size(14.0).color(nombre));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(RichText::new(estado).size(13.0).color(color));
@@ -578,11 +578,11 @@ fn final_del_envio(ui: &mut egui::Ui, estado: &Estado) -> Option<Accion> {
     accion
 }
 
-/// El interruptor del modo defensa: una pastilla que se pone roja y una perilla que se desliza.
+/// El interruptor del modo defensa: Una pastilla que se pone roja y una perilla que se desliza.
 fn interruptor(ui: &mut egui::Ui, encendido: bool, activo: bool) -> egui::Response {
     let sentido = if activo { Sense::click() } else { Sense::hover() }; // Apagado no responde al clic
     let (rect, resp) = ui.allocate_exact_size(vec2(46.0, 26.0), sentido);
-    let t = ui.ctx().animate_bool(resp.id, encendido); // Va de 0 a 1 en un instante: la perilla se desliza
+    let t = ui.ctx().animate_bool(resp.id, encendido); // Va de 0 a 1 en un instante: La perilla se desliza
     let tenue = if activo { 1.0 } else { 0.55 }; // Más tenue cuando no se puede mover
     let fondo = camelia::mezcla(tema::REJILLA, tema::ROJO, t).gamma_multiply(tenue);
     ui.painter().rect_filled(rect, CornerRadius::same(13), fondo);
@@ -595,7 +595,7 @@ fn interruptor(ui: &mut egui::Ui, encendido: bool, activo: bool) -> egui::Respon
     }
 }
 
-// Un chip con la clave de un paso; los del modo defensa van con orilla roja
+// Un chip con la clave de un paso, los del modo defensa van con orilla roja
 fn chip_paso(ui: &mut egui::Ui, clave: &str, es_defensa: bool) {
     let (orilla, color) = if es_defensa { (tema::ROJO, tema::ROSA) } else { (tema::REJILLA, tema::TEXTO_SUAVE) };
     Frame::new()
@@ -607,7 +607,7 @@ fn chip_paso(ui: &mut egui::Ui, clave: &str, es_defensa: bool) {
         });
 }
 
-// El panel de la demo: qué altera el atacante y el botón para simular un envío
+// El panel de la demo: Qué altera el atacante y el botón para simular un envío
 fn panel_demo(ui: &mut egui::Ui, elegido: Escenario) -> Option<Accion> {
     let mut accion = None;
     Frame::new()
@@ -616,7 +616,7 @@ fn panel_demo(ui: &mut egui::Ui, elegido: Escenario) -> Option<Accion> {
         .inner_margin(Margin::symmetric(18, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            // CollapsingHeader se abre y se cierra con la flechita; egui recuerda si está abierto
+            // CollapsingHeader se abre y se cierra con la flechita, egui recuerda si está abierto
             egui::CollapsingHeader::new(tema::fuerte("Solo para la demo: qué altera el atacante", 14.0).color(tema::TEXTO))
                 .default_open(true)
                 .show(ui, |ui| {

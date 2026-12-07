@@ -1,14 +1,14 @@
-//! La camelia de la pantalla Recibir: siete pétalos, uno por paso (A, B y 9 a 13), y los
+//! La camelia de la pantalla Recibir: Siete pétalos, uno por paso (A, B y 9 a 13), y los
 //! anillos del escudo del modo defensa. Todo se dibuja a mano con el Painter de egui.
 //!
-//! Las animaciones no guardan cuadros: guardan cuándo empezó cada cambio, y en cada cuadro
+//! Las animaciones no guardan cuadros: Guardan cuándo empezó cada cambio, y en cada cuadro
 //! se calcula cómo debe verse según el tiempo que ha pasado desde entonces.
 
 use super::tema; // Los colores del proyecto
 use eframe::egui::{self, vec2, Color32, Pos2, Shape, Stroke, Vec2};
 use std::f32::consts::TAU; // TAU = 2π, una vuelta completa en radianes
 
-/// Medida del dibujo original: todo se escala a partir de un cuadro de 520 × 520.
+/// Medida del dibujo original: Todo se escala a partir de un cuadro de 520 × 520.
 const LADO_BASE: f32 = 520.0;
 
 /// Cuánto tarda un pétalo en pasar de un color a otro.
@@ -29,12 +29,12 @@ const DORADO_OSCURO: Color32 = Color32::from_rgb(0xb5, 0x85, 0x2a);
 pub enum Petalo {
     Lleno, // Su paso pasó (o la flor está en reposo)
     Vacio, // Su paso todavía no corre
-    EnCurso, // Su paso está corriendo: late
+    EnCurso, // Su paso está corriendo: Late
     Marchito, // Su paso falló
     Dormido, // Su paso no corre porque el modo defensa está apagado (A y B)
 }
 
-/// Los tres anillos del escudo: radio, grosor, largo de la raya, hueco, vuelta al cerrarse y duración.
+/// Los tres anillos del escudo: Radio, grosor, largo de la raya, hueco, vuelta al cerrarse y duración.
 // Del más interno al más externo. Los grados positivos giran a favor del reloj
 const ANILLOS: [(f32, f32, f32, f32, f32, f64); 3] = [
     (192.0, 7.0, 2.5, 9.0, 540.0, 1.1),
@@ -48,14 +48,14 @@ const TRABADO: f64 = 1.7;
 /// Estado de la flor y del escudo.
 pub struct Camelia {
     petalos: [(Petalo, f64); 7], // Cómo se ve cada pétalo y desde cuándo (para el fundido)
-    caida: Option<f64>, // Cuándo empezó a caer la flor; None si está en su lugar
+    caida: Option<f64>, // Cuándo empezó a caer la flor, None si está en su lugar
     escudo: (bool, f64), // Si el escudo está cerrado y desde cuándo (para la animación)
 }
 
 impl Camelia {
     /// Flor completa con el escudo cerrado y sin animaciones pendientes.
     pub fn nueva() -> Self {
-        // -100.0: los cambios "ya pasaron hace mucho", así que todo se ve en su estado final
+        // -100.0: Los cambios "ya pasaron hace mucho", así que todo se ve en su estado final
         Self { petalos: [(Petalo::Lleno, -100.0); 7], caida: None, escudo: (true, -100.0) }
     }
 
@@ -74,7 +74,7 @@ impl Camelia {
         self.petalos.get(indice).map(|p| p.0)
     }
 
-    /// La flor cae entera y se desvanece: un paso falló.
+    /// La flor cae entera y se desvanece: Un paso falló.
     pub fn caer(&mut self, ahora: f64) {
         self.caida = Some(ahora);
     }
@@ -100,14 +100,14 @@ impl Camelia {
         let escala = lado / LADO_BASE;
         let mut centro = rect.center();
 
-        // El golpecito del escudo al trabarse: la flor tiembla 3 px
+        // El golpecito del escudo al trabarse: La flor tiembla 3 px
         let (cerrado, desde) = self.escudo;
         let t_escudo = ahora - desde;
         if cerrado {
             centro += golpe(t_escudo - TRABADO) * escala;
         }
 
-        // Fondo: el círculo grabado y sus rayos
+        // Fondo: El círculo grabado y sus rayos
         pintor.circle_stroke(centro, 250.0 * escala, Stroke::new(1.0, tema::BORDE));
         for k in 0..36 {
             let a = k as f32 * TAU / 36.0;
@@ -157,7 +157,7 @@ impl Camelia {
 
     // Los siete pétalos y el centro, con la caída si hay. Regresa true si algo se mueve
     fn dibujar_flor(&self, pintor: &egui::Painter, centro: Pos2, escala: f32, ahora: f64) -> bool {
-        // La caída: un saltito hacia arriba y luego cae girando mientras se desvanece
+        // La caída: Un saltito hacia arriba y luego cae girando mientras se desvanece
         let (desplazo, giro_caida, alfa) = match self.caida {
             Some(desde) => {
                 let p = progreso(ahora - desde, CAIDA);
@@ -167,7 +167,7 @@ impl Camelia {
             None => (Vec2::ZERO, 0.0, 1.0),
         };
         if alfa <= 0.0 {
-            return false; // Ya cayó: no hay nada que dibujar
+            return false; // Ya cayó: No hay nada que dibujar
         }
         let mueve = |p: Pos2| girar(p, centro, giro_caida) + desplazo; // Aplica la caída a cada punto
 
@@ -180,7 +180,7 @@ impl Camelia {
             let relleno = con_alfa(relleno, alfa);
             let orilla = con_alfa(orilla, alfa);
             if estado == Petalo::Dormido {
-                // Dormido: sin relleno de color y con la orilla punteada
+                // Dormido: Sin relleno de color y con la orilla punteada
                 pintor.add(Shape::convex_polygon(contorno.clone(), relleno, Stroke::NONE));
                 let mut cerrada = contorno.clone();
                 cerrada.push(contorno[0]);
@@ -188,7 +188,7 @@ impl Camelia {
             } else {
                 pintor.add(Shape::convex_polygon(contorno, relleno, Stroke::new(1.4 * escala, orilla)));
                 if estado == Petalo::Lleno || estado == Petalo::Marchito {
-                    // La vena: una línea del centro hacia la punta
+                    // La vena: Una línea del centro hacia la punta
                     let base = petalo_en(centro, angulo, escala, vec2(0.0, -14.0));
                     let punta = petalo_en(centro, angulo, escala, vec2(0.0, -120.0));
                     let vena = if estado == Petalo::Lleno { tema::ROJO_OSCURO } else { NARANJA };
@@ -211,7 +211,7 @@ impl Camelia {
 
 // ---------- Geometría ----------
 
-/// Contorno de un pétalo: una gota con la base cerca del centro y la punta hacia afuera.
+/// Contorno de un pétalo: Una gota con la base cerca del centro y la punta hacia afuera.
 // Se muestrean dos curvas de Bézier (la orilla izquierda y la derecha) y se juntan
 pub fn contorno_petalo(centro: Pos2, angulo: f32, escala: f32) -> Vec<Pos2> {
     // Puntos de control del dibujo original, con la base en (0, 0) y la punta en (0, -194)
@@ -220,7 +220,7 @@ pub fn contorno_petalo(centro: Pos2, angulo: f32, escala: f32) -> Vec<Pos2> {
     let mut puntos = Vec::new();
     for curva in [izquierda, derecha] {
         for k in 0..16 {
-            // 16 puntos por curva; el último de cada una lo pone la siguiente
+            // 16 puntos por curva, el último de cada una lo pone la siguiente
             let p = bezier(curva, k as f32 / 16.0);
             puntos.push(petalo_en(centro, angulo, escala, p));
         }
@@ -228,7 +228,7 @@ pub fn contorno_petalo(centro: Pos2, angulo: f32, escala: f32) -> Vec<Pos2> {
     puntos
 }
 
-/// Lleva un punto del dibujo del pétalo a la pantalla: lo achica a 0.85, lo corre para el
+/// Lleva un punto del dibujo del pétalo a la pantalla: Lo achica a 0.85, lo corre para el
 /// efecto de molinete y lo gira `angulo` alrededor del centro de la flor.
 fn petalo_en(centro: Pos2, angulo: f32, escala: f32, p: Vec2) -> Pos2 {
     let local = (p * 0.85 + vec2(8.0, -6.0)) * escala;
@@ -248,7 +248,7 @@ pub fn girar(p: Pos2, centro: Pos2, angulo: f32) -> Pos2 {
     centro + vec2(d.x * c - d.y * s, d.x * s + d.y * c)
 }
 
-/// Un anillo rayado girado `giro` grados: se recorre el círculo empezando en ese ángulo.
+/// Un anillo rayado girado `giro` grados: Se recorre el círculo empezando en ese ángulo.
 fn anillo_rayado(centro: Pos2, radio: f32, giro: f32, trazo: Stroke, raya: f32, hueco: f32) -> Vec<Shape> {
     let inicio = giro.to_radians();
     let puntos: Vec<Pos2> = (0..=180).map(|k| centro + Vec2::angled(inicio + k as f32 * TAU / 180.0) * radio).collect();
@@ -267,18 +267,18 @@ fn sale(p: f32) -> f32 {
     1.0 - (1.0 - p).powi(3)
 }
 
-/// Arranca lento y acelera: para caer.
+/// Arranca lento y acelera: Para caer.
 fn entra(p: f32) -> f32 {
     p * p * p
 }
 
-/// Arranca y frena suave, con un pequeño rebote al final: para los pernos.
+/// Arranca y frena suave, con un pequeño rebote al final: Para los pernos.
 fn suave(p: f32) -> f32 {
     let x = p - 1.0;
     1.0 + 2.7 * x * x * x + 1.7 * x * x
 }
 
-/// Giro de un anillo al cerrar el escudo: se pasa un poco, rebota y se traba. También dice cuánto rojo lleva (0 a 1).
+/// Giro de un anillo al cerrar el escudo: Se pasa un poco, rebota y se traba. También dice cuánto rojo lleva (0 a 1).
 pub fn giro_al_cerrar(t: f64, vuelta: f32, duracion: f64) -> (f32, f32) {
     let p = progreso(t, duracion);
     let fraccion = if p < 0.78 {
@@ -294,7 +294,7 @@ pub fn giro_al_cerrar(t: f64, vuelta: f32, duracion: f64) -> (f32, f32) {
     (vuelta * fraccion, rojo)
 }
 
-/// Giro de un anillo al abrir el escudo: se destraba hacia atrás y gira 120° mientras pierde el rojo.
+/// Giro de un anillo al abrir el escudo: Se destraba hacia atrás y gira 120° mientras pierde el rojo.
 pub fn giro_al_abrir(t: f64) -> (f32, f32) {
     let p = progreso(t, 0.8);
     let giro = if p < 0.25 { -12.0 * p / 0.25 } else { -12.0 + 132.0 * sale((p - 0.25) / 0.75) };
@@ -319,7 +319,7 @@ fn colores_petalo(estado: Petalo, t: f64, ahora: f64) -> (Color32, Color32) {
         Petalo::Lleno => (mezcla(tema::TARJETA, tema::ROJO, fundido), mezcla(tema::REJILLA, tema::ROSA, fundido)),
         Petalo::Vacio | Petalo::Dormido => (tema::TARJETA, tema::REJILLA),
         Petalo::EnCurso => {
-            // Late: va y viene entre vacío y rojo oscuro cada 1.4 s
+            // Late: Va y viene entre vacío y rojo oscuro cada 1.4 s
             let latido = 0.5 - 0.5 * ((ahora * TAU as f64 / 1.4).cos() as f32);
             (mezcla(tema::TARJETA, tema::ROJO_OSCURO, latido), mezcla(tema::REJILLA, tema::ROSA, latido))
         }

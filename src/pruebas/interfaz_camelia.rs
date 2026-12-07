@@ -1,4 +1,4 @@
-//! Pruebas de `interfaz/camelia.rs`: las curvas de las animaciones, la forma de los pétalos y el dibujo.
+//! Pruebas de `interfaz/camelia.rs`: Las curvas de las animaciones, la forma de los pétalos y el dibujo.
 
 use super::*; // Trae todo lo de interfaz/camelia.rs, también lo privado
 use eframe::egui::pos2; // Para armar puntos en las pruebas
@@ -20,7 +20,7 @@ fn al_cerrar_el_anillo_se_pasa_rebota_y_se_traba() {
         assert_eq!(inicio, 0.0);
         assert!((fin - vuelta).abs() < 0.01, "terminó en {fin} y no en {vuelta}");
         assert_eq!((rojo_inicio, rojo_fin), (0.0, 1.0));
-        // En algún momento se pasa de la vuelta completa: es el rebote de la caja fuerte
+        // En algún momento se pasa de la vuelta completa: Es el rebote de la caja fuerte
         let maximo = (0..100).map(|k| giro_al_cerrar(duracion * k as f64 / 100.0, vuelta, duracion).0.abs()).fold(0.0, f32::max);
         assert!(maximo > vuelta.abs(), "el anillo de {vuelta}° nunca se pasó");
     }
@@ -47,7 +47,7 @@ fn el_petalo_tiene_base_y_punta() {
     let lejos = distancias.iter().cloned().fold(0.0, f32::max);
     assert!(cerca < 15.0, "la base quedó a {cerca} del centro");
     assert!(lejos > 160.0 && lejos < 175.0, "la punta quedó a {lejos} del centro");
-    // El primer pétalo apunta hacia arriba (y menor que el centro); el que está a media vuelta, hacia abajo
+    // El primer pétalo apunta hacia arriba (y menor que el centro), el que está a media vuelta, hacia abajo
     let punta_arriba = contorno[16];
     let punta_abajo = contorno_petalo(centro, TAU / 2.0, 1.0)[16];
     assert!(punta_arriba.y < centro.y && punta_abajo.y > centro.y);
@@ -98,7 +98,7 @@ fn dibujar_no_truena() {
     let mut cuadro = ctx.run_ui(egui::RawInput::default(), |ui| {
         moviendo = camelia.dibujar(ui, 300.0);
     });
-    // Sin ventana de verdad nadie sube las texturas (las letras) a la tarjeta de video: se descartan a mano
+    // Sin ventana de verdad nadie sube las texturas (las letras) a la tarjeta de video: Se descartan a mano
     cuadro.textures_delta.clear();
     assert!(moviendo, "recién cambiada, la flor debe estar animándose");
 }

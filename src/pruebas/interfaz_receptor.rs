@@ -1,4 +1,4 @@
-//! Pruebas de `interfaz/receptor.rs`: las alteraciones de la demostración y el hilo del receptor.
+//! Pruebas de `interfaz/receptor.rs`: Las alteraciones de la demostración y el hilo del receptor.
 
 use super::*; // Trae todo lo de interfaz/receptor.rs, también lo privado
 use std::sync::OnceLock; // Valor que se calcula una sola vez y se comparte entre pruebas
@@ -80,7 +80,7 @@ fn los_escenarios_van_en_el_orden_del_diseno() {
     );
 }
 
-// Espera hasta 60 s a que llegue un aviso que cumpla `buscado`; guarda todos los que pasen por el camino
+// Espera hasta 60 s a que llegue un aviso que cumpla `buscado`, guarda todos los que pasen por el camino
 fn esperar(receptor: &Receptor, vistos: &mut Vec<Aviso>, buscado: impl Fn(&Aviso) -> bool) -> bool {
     let limite = Instant::now() + Duration::from_secs(60);
     while Instant::now() < limite {
@@ -97,7 +97,7 @@ fn esperar(receptor: &Receptor, vistos: &mut Vec<Aviso>, buscado: impl Fn(&Aviso
 }
 
 #[test]
-// El recorrido completo de la demo por el hilo: registro, solicitud, procesar y acuse firmado
+// El recorrido completo de la demo por el hilo: Registro, solicitud, procesar y acuse firmado
 fn el_hilo_recibe_una_demo_completa() {
     let datos = carpeta();
     let recibidos = carpeta();
@@ -112,7 +112,7 @@ fn el_hilo_recibe_una_demo_completa() {
     receptor.ordenar(Orden::Responder(true));
     assert!(esperar(&receptor, &mut avisos, |a| matches!(a, Aviso::Terminado { .. })), "no terminó");
 
-    // El último aviso es el acuse: pasó, va firmado por este receptor y el archivo quedó guardado
+    // El último aviso es el acuse: Pasó, va firmado por este receptor y el archivo quedó guardado
     let Some(Aviso::Terminado { acuse, ruta }) = avisos.pop() else { panic!("el último aviso no es Terminado") };
     assert!(acuse.ok, "falló en {:?}", acuse.paso_fallido);
     let publica = llaves().0.publica.clone();
@@ -131,7 +131,7 @@ fn el_hilo_recibe_una_demo_completa() {
 }
 
 #[test]
-// Si la persona rechaza el registro y el envío llega de todos modos, el modo defensa lo para en B;
+// Si la persona rechaza el registro y el envío llega de todos modos, el modo defensa lo para en B,
 // si rechaza el envío, el paquete se borra sin abrirse
 fn rechazar_registro_y_rechazar_envio() {
     let datos = carpeta();
@@ -149,7 +149,7 @@ fn rechazar_registro_y_rechazar_envio() {
     let Some(Aviso::Terminado { acuse, .. }) = avisos.pop() else { panic!("el último aviso no es Terminado") };
     assert_eq!(acuse.paso_fallido.as_deref(), Some("B Firma"));
 
-    // Como no se aprobó, vuelve a pedir registro; esta vez se aprueba, pero el envío se rechaza
+    // Como no se aprobó, vuelve a pedir registro, esta vez se aprueba, pero el envío se rechaza
     receptor.ordenar(Orden::Simular(Escenario::SinAlteracion));
     assert!(esperar(&receptor, &mut avisos, |a| matches!(a, Aviso::RegistroPendiente { .. })));
     receptor.ordenar(Orden::Registro { aprobar: true });
@@ -165,7 +165,7 @@ fn rechazar_registro_y_rechazar_envio() {
 }
 
 #[test]
-// Un envío por la red, por HTTP de verdad: registro, «¿Aceptar envío?», validaciones y acuse firmado.
+// Un envío por la red, por HTTP de verdad: Registro, «¿Aceptar envío?», validaciones y acuse firmado.
 // Después, un envío que la persona rechaza da 403 y la ventana no lo ve como error
 fn el_servidor_recibe_un_envio_por_la_red() {
     let datos = carpeta();
@@ -173,7 +173,7 @@ fn el_servidor_recibe_un_envio_por_la_red() {
     let receptor = Receptor::iniciar(identidad_receptor(), datos.clone(), recibidos.clone(), egui::Context::default());
     let mut avisos = Vec::new();
 
-    // Puerto 0: el sistema elige uno libre. Sin nombre, la prueba no se anuncia en la red
+    // Puerto 0: El sistema elige uno libre. Sin nombre, la prueba no se anuncia en la red
     receptor.ordenar(Orden::Encender { direccion: "127.0.0.1:0".into(), anuncio: None });
     assert!(esperar(&receptor, &mut avisos, |a| matches!(a, Aviso::Servidor(Some(_)))), "no se encendió");
     let Some(Aviso::Servidor(Some(direccion))) = avisos.pop() else { panic!("el último aviso no es Servidor") };
@@ -193,7 +193,7 @@ fn el_servidor_recibe_un_envio_por_la_red() {
     let bytes = fs::read(&ruta).unwrap();
     let mandar = |base: &str, bytes: Vec<u8>| {
         let url = format!("{base}/mensaje");
-        // Ok trae el JSON del acuse; Err trae el código HTTP (ureq trata 4xx como error)
+        // Ok trae el JSON del acuse, Err trae el código HTTP (ureq trata 4xx como error)
         thread::spawn(move || {
             ureq::post(&url).send_bytes(&bytes).map(|r| r.into_string().unwrap()).map_err(|e| match e {
                 ureq::Error::Status(codigo, _) => codigo,

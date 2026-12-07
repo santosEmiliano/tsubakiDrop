@@ -1,7 +1,7 @@
-//! Pantalla Bitácora: cada paso de cada envío con la hora en que pasó y su resultado,
+//! Pantalla Bitácora: Cada paso de cada envío con la hora en que pasó y su resultado,
 //! con un filtro para ver solo los fallos.
 //!
-//! Vive solo en memoria mientras la app está abierta: no se escribe en disco un registro
+//! Vive solo en memoria mientras la app está abierta: No se escribe en disco un registro
 //! con nombres de archivos ni direcciones.
 
 use super::{camelia, piezas, tema}; // El naranja del pétalo marchito, piezas compartidas y colores
@@ -13,7 +13,7 @@ use tsubakidrop::evento::Evento; // Un paso de las validaciones
 #[derive(Clone, Debug, PartialEq)] // Se copia, se imprime y se compara en las pruebas
 pub struct Linea {
     pub hora: String, // "18:44:30"
-    pub origen: &'static str, // Quién hizo el paso; por ahora siempre "Receptor"
+    pub origen: &'static str, // Quién hizo el paso, por ahora siempre "Receptor"
     pub clave: String, // "9", "A"… o "—" si falló antes de los pasos (el formato)
     pub paso: String, // "Blake2"
     pub detalle: String, // Lo que reportó el paso
@@ -37,7 +37,7 @@ impl Linea {
 }
 
 /// Lo que la pantalla Bitácora recuerda entre un cuadro y el siguiente.
-#[derive(Default)] // Arranca con solo_fallos en false: se ve todo
+#[derive(Default)] // Arranca con solo_fallos en false: Se ve todo
 pub struct PantallaBitacora {
     solo_fallos: bool, // El filtro elegido
 }
@@ -62,7 +62,7 @@ pub fn mostrar(ui: &mut egui::Ui, pantalla: &mut PantallaBitacora, lineas: &[Lin
 
     let visibles = filtrar(lineas, pantalla.solo_fallos);
     piezas::tarjeta(ui, |ui| {
-        // Vacía: en vez de dejar el hueco, se explica qué va a aparecer
+        // Vacía: En vez de dejar el hueco, se explica qué va a aparecer
         if visibles.is_empty() {
             let texto = if pantalla.solo_fallos {
                 "Ningún envío ha fallado."
@@ -81,7 +81,7 @@ pub fn mostrar(ui: &mut egui::Ui, pantalla: &mut PantallaBitacora, lineas: &[Lin
     });
 }
 
-// Botón de filtro: relleno rojo el elegido, solo orilla el otro
+// Botón de filtro: Relleno rojo el elegido, solo orilla el otro
 fn filtro(ui: &mut egui::Ui, texto: &str, elegido: bool) -> egui::Response {
     let boton = egui::Button::new(tema::fuerte(texto, 14.0).color(tema::TEXTO))
         .fill(if elegido { tema::ROJO } else { Color32::TRANSPARENT })
@@ -90,7 +90,7 @@ fn filtro(ui: &mut egui::Ui, texto: &str, elegido: bool) -> egui::Response {
     ui.add(boton).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-// Una fila: marca de fallo, hora, origen, clave, paso, detalle y resultado
+// Una fila: Marca de fallo, hora, origen, clave, paso, detalle y resultado
 fn fila(ui: &mut egui::Ui, l: &Linea) {
     ui.horizontal(|ui| {
         // La marca naranja a la izquierda solo en los fallos, para encontrarlos de un vistazo
@@ -111,10 +111,10 @@ fn fila(ui: &mut egui::Ui, l: &Linea) {
     });
 }
 
-// Un texto en un espacio de ancho fijo, pegado a la izquierda; si no cabe, se corta con "…"
+// Un texto en un espacio de ancho fijo, pegado a la izquierda, si no cabe, se corta con "…"
 fn celda(ui: &mut egui::Ui, ancho: f32, texto: RichText) {
     ui.allocate_ui_with_layout(vec2(ancho, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-        ui.set_width(ancho); // Ocupa el ancho completo aunque el texto sea corto: así se alinean las columnas
+        ui.set_width(ancho); // Ocupa el ancho completo aunque el texto sea corto: Así se alinean las columnas
         ui.add(egui::Label::new(texto).truncate());
     });
 }

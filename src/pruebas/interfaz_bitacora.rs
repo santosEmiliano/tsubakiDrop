@@ -1,9 +1,9 @@
-//! Pruebas de `interfaz/bitacora.rs`: cómo se arma cada fila y el filtro de fallos.
+//! Pruebas de `interfaz/bitacora.rs`: Cómo se arma cada fila y el filtro de fallos.
 
 use super::*; // Trae todo lo de interfaz/bitacora.rs, también lo privado
 
 #[test]
-// El paso se parte en su clave y su nombre; uno sin clave (el formato) lleva "—"
+// El paso se parte en su clave y su nombre, uno sin clave (el formato) lleva "—"
 fn la_fila_separa_clave_y_paso() {
     let fila = Linea::del_receptor(&Evento::fallo("9 Blake2", "el Blake2 no coincide"));
     assert_eq!((fila.clave.as_str(), fila.paso.as_str(), fila.ok), ("9", "Blake2", false));

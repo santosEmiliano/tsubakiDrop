@@ -2,6 +2,7 @@
 //! cercanos, del radar o escribiendo su IP) y luego qué se le envía.
 
 use super::cercanos::{self, Cercanos};
+use super::emparejar::{self, Emparejamiento, Fase}; // El paso del código de 6 dígitos
 use super::envio::{self, Envio};
 use super::identidad::EstadoIdentidad;
 use super::{piezas, tema};
@@ -39,6 +40,8 @@ impl Destino {
 pub enum Paso {
     /// Eligiendo a quién enviar.
     Elegir,
+    /// Ya hay destino; se teclea el código que muestra su pantalla.
+    Emparejar(Destino),
     /// Ya hay destino; falta decir qué se envía.
     Componer(Destino),
     /// Cifrando (o ya terminó): el avance vive en `PantallaEnviar::envio`.
@@ -52,11 +55,12 @@ pub struct PantallaEnviar {
     error_ip: Option<&'static str>,   // Por qué no se aceptó esa IP
     pub borrador: Borrador,           // Lo que se va a enviar (sobrevive si se cambia de destino)
     envio: Option<Envio>,             // El envío en curso o el último que terminó
+    emparejamiento: Option<Emparejamiento>, // Con el equipo elegido; guarda su llave ya comprobada
 }
 
 impl Default for PantallaEnviar {
     fn default() -> Self {
-        Self { paso: Paso::Elegir, ip_texto: String::new(), error_ip: None, borrador: Borrador::default(), envio: None }
+        Self { paso: Paso::Elegir, ip_texto: String::new(), error_ip: None, borrador: Borrador::default(), envio: None, emparejamiento: None }
     }
 }
 
@@ -171,9 +175,18 @@ impl PantallaEnviar {
                 self.error_ip = None;
                 // Sin anuncio no sabemos su nombre ni su huella: usamos la IP como nombre
                 // y el puerto que fija el contrato
-                self.paso = Paso::Componer(Destino { nombre: ip.to_string(), ip, puerto: PUERTO_SERVIDOR, huella: None });
+                self.paso = Paso::Emparejar(Destino { nombre: ip.to_string(), ip, puerto: PUERTO_SERVIDOR, huella: None });
             }
             Err(mensaje) => self.error_ip = Some(mensaje), // Nos quedamos en Elegir con el aviso
+        }
+    }
+
+    /// Si el emparejamiento ya terminó bien, pasa a escribir qué se envía.
+    fn avanzar_si_emparejado(&mut self) {
+        if let Paso::Emparejar(destino) = &self.paso {
+            if self.emparejamiento.as_ref().is_some_and(|e| e.fase == Fase::Emparejado) {
+                self.paso = Paso::Componer(destino.clone());
+            }
         }
     }
 
@@ -189,19 +202,49 @@ pub fn mostrar(ui: &mut egui::Ui, pantalla: &mut PantallaEnviar, cercanos: &Cerc
     if let Some(e) = &mut pantalla.envio {
         e.revisar();
     }
+    if let Some(e) = &mut pantalla.emparejamiento {
+        e.revisar(); // Y lo que haya contestado el emparejamiento
+    }
+    pantalla.avanzar_si_emparejado();
     // Si en este cuadro se eligió destino o se pidió volver, lo guardamos aquí y lo aplicamos
     // al final: no se puede cambiar `pantalla.paso` mientras lo estamos leyendo en el `match`
     let mut nuevo_paso: Option<Paso> = None;
     match &pantalla.paso {
         Paso::Elegir => {
             if let Some(d) = elegir(ui, pantalla, cercanos) {
-                nuevo_paso = Some(Paso::Componer(d));
+                pantalla.emparejamiento = None; // Destino nuevo, emparejamiento nuevo
+                nuevo_paso = Some(Paso::Emparejar(d));
+            }
+        }
+        Paso::Emparejar(destino) => {
+            // Se empieza en cuanto están las llaves, porque hacen falta para firmar
+            if pantalla.emparejamiento.is_none() {
+                if let EstadoIdentidad::Lista { identidad, .. } = identidad {
+                    let llaves = std::sync::Arc::clone(identidad);
+                    pantalla.emparejamiento = Some(Emparejamiento::iniciar(destino.clone(), llaves, None, ui.ctx().clone()));
+                }
+            }
+            match emparejar::mostrar(ui, destino, pantalla.emparejamiento.as_mut()) {
+                emparejar::Accion::Nada => {}
+                emparejar::Accion::Confirmar => {
+                    if let Some(e) = &mut pantalla.emparejamiento {
+                        e.confirmar(ui.ctx().clone());
+                    }
+                }
+                emparejar::Accion::Reintentar => pantalla.emparejamiento = None, // Se vuelve a iniciar solo
+                emparejar::Accion::Volver => nuevo_paso = Some(Paso::Elegir),
+                emparejar::Accion::Omitir => {
+                    pantalla.emparejamiento = None;
+                    nuevo_paso = Some(Paso::Componer(destino.clone()));
+                }
             }
         }
         Paso::Componer(destino) => {
             // `componer` necesita el borrador para escribir en él (&mut) y el destino solo para
             // leerlo. Son campos distintos de `pantalla`, así que Rust deja prestar los dos a la vez
-            match componer(ui, &mut pantalla.borrador, destino, identidad) {
+            // pem_receptor() solo da algo si el emparejamiento terminó bien
+            let emparejado = pantalla.emparejamiento.as_ref().and_then(|e| e.pem_receptor()).is_some();
+            match componer(ui, &mut pantalla.borrador, destino, identidad, emparejado) {
                 Accion::Nada => {}
                 Accion::Volver => nuevo_paso = Some(Paso::Elegir),
                 Accion::Enviar(contenido, ident) => {
@@ -230,6 +273,9 @@ pub fn mostrar(ui: &mut egui::Ui, pantalla: &mut PantallaEnviar, cercanos: &Cerc
         }
     }
     if let Some(p) = nuevo_paso {
+        if p == Paso::Elegir {
+            pantalla.emparejamiento = None; // Al soltar el destino se olvida su emparejamiento
+        }
         pantalla.paso = p;
     }
 }
@@ -258,7 +304,7 @@ fn empezar_envio(
 }
 
 /// Paso 2: qué se envía (izquierda) y a quién (tarjeta Destino, derecha).
-fn componer(ui: &mut egui::Ui, borrador: &mut Borrador, destino: &Destino, identidad: &EstadoIdentidad) -> Accion {
+fn componer(ui: &mut egui::Ui, borrador: &mut Borrador, destino: &Destino, identidad: &EstadoIdentidad, emparejado: bool) -> Accion {
     let mut accion = Accion::Nada;
     if piezas::boton_contorno(ui, "‹  Elegir otro equipo").clicked() {
         accion = Accion::Volver;
@@ -306,6 +352,8 @@ fn componer(ui: &mut egui::Ui, borrador: &mut Borrador, destino: &Destino, ident
         ui.vertical(|ui| {
             ui.set_width(derecha);
             tarjeta_destino(ui, destino);
+            ui.add_space(8.0);
+            piezas::chip(ui, if emparejado { "Emparejado" } else { "Sin emparejar" });
         });
     });
     accion
@@ -803,12 +851,12 @@ mod pruebas {
     }
 
     #[test]
-    fn una_ip_valida_pasa_a_componer_con_el_puerto_del_contrato() {
+    fn una_ip_valida_pasa_a_emparejar_con_el_puerto_del_contrato() {
         let mut p = PantallaEnviar { ip_texto: "192.168.100.20".into(), ..Default::default() };
         p.conectar_por_ip();
         assert_eq!(
             p.paso,
-            Paso::Componer(Destino {
+            Paso::Emparejar(Destino {
                 nombre: "192.168.100.20".into(),
                 ip: Ipv4Addr::new(192, 168, 100, 20),
                 puerto: PUERTO_SERVIDOR,
@@ -922,6 +970,29 @@ mod pruebas {
         e.fin = Some(Err("no existe".into()));
         assert_eq!(estado_paso(&e, 1), EstadoPaso::Fallo);
         assert_eq!(estado_paso(&e, 2), EstadoPaso::Pendiente);
+    }
+
+    #[test]
+    // Solo al quedar emparejado se pasa a componer; mientras tanto (o si falla) se queda en Emparejar
+    fn solo_emparejado_pasa_a_componer() {
+        use tsubakidrop::cripto::rsa_llaves::Identidad;
+        let dir = std::env::temp_dir().join(format!("tsubaki-enviar-llaves-{}", uuid::Uuid::new_v4()));
+        let llaves = std::sync::Arc::new(Identidad::cargar_o_generar(&dir).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut p = PantallaEnviar { ip_texto: "127.0.0.1".into(), ..Default::default() };
+        p.conectar_por_ip();
+        let Paso::Emparejar(destino) = &p.paso else { panic!("debió ir a Emparejar") };
+        let mut e = Emparejamiento::iniciar(destino.clone(), llaves, None, egui::Context::default());
+        e.fase = Fase::Confirmando;
+        p.emparejamiento = Some(e);
+        p.avanzar_si_emparejado();
+        assert!(matches!(p.paso, Paso::Emparejar(_)));
+        p.emparejamiento.as_mut().unwrap().fase = Fase::Fallo("no".into());
+        p.avanzar_si_emparejado();
+        assert!(matches!(p.paso, Paso::Emparejar(_)));
+        p.emparejamiento.as_mut().unwrap().fase = Fase::Emparejado;
+        p.avanzar_si_emparejado();
+        assert!(matches!(p.paso, Paso::Componer(_)));
     }
 
     #[test]

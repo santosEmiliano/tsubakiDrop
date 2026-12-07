@@ -125,3 +125,16 @@ fn sin_receptor_termina_en_fallo() {
     e.confirmar(egui::Context::default());
     assert!(matches!(e.fase, Fase::Fallo(_)));
 }
+
+#[test]
+// El campo del código deja solo dígitos y como máximo seis, aunque se pegue con espacios o letras
+fn el_campo_solo_admite_seis_digitos() {
+    let limpiar = |t: &str| {
+        let mut texto = t.to_string();
+        solo_digitos(&mut texto);
+        texto
+    };
+    assert_eq!(limpiar("482 913"), "482913");
+    assert_eq!(limpiar("4a8-2ñ9134567"), "482913");
+    assert_eq!(limpiar("hola"), "");
+}

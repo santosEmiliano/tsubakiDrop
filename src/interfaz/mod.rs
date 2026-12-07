@@ -127,11 +127,25 @@ fn pestana(ui: &mut egui::Ui, texto: &str, activa: bool) -> bool {
     resp.clicked()
 }
 
-/// Nombre de la computadora según Windows (COMPUTERNAME) o Linux/macOS (HOSTNAME).
+/// Nombre de la computadora: En Windows viene en COMPUTERNAME; en macOS y Linux se le pregunta al sistema.
 fn nombre_equipo() -> String {
-    std::env::var("COMPUTERNAME") // Result: Ok(nombre) o Err si no existe la variable
-        .or_else(|_| std::env::var("HOSTNAME")) // Si falló, prueba la otra
-        .unwrap_or_else(|_| "sin nombre".into()) // Si las dos fallan, un texto fijo
+    std::env::var("COMPUTERNAME")
+        .ok() // Result a Option: None si no existe la variable
+        .or_else(nombre_del_sistema) // Solo si no había, se prueba lo otro
+        .unwrap_or_else(|| "sin nombre".into()) // Si las dos fallan, un texto fijo
+}
+
+// macOS y Linux no pasan la variable HOSTNAME a los programas: Se ejecuta el comando `hostname`
+fn nombre_del_sistema() -> Option<String> {
+    let salida = std::process::Command::new("hostname").output().ok()?;
+    limpiar_nombre(&String::from_utf8_lossy(&salida.stdout))
+}
+
+// "MacBook-Air.local\n" → "MacBook-Air". None si no queda nada
+fn limpiar_nombre(texto: &str) -> Option<String> {
+    let nombre = texto.trim(); // Quita el salto de línea del final
+    let nombre = nombre.strip_suffix(".local").unwrap_or(nombre); // Quita ".local" si lo trae
+    (!nombre.is_empty()).then(|| nombre.to_string()) // then: Some solo si la condición es cierta
 }
 
 // `impl eframe::App for App` = "App cumple con lo que eframe pide de una aplicación".
@@ -140,6 +154,9 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.identidad.revisar(); // ¿Ya terminó de cargar las llaves?
         self.cercanos.revisar(Instant::now()); // Recoge anuncios nuevos y quita a los que se fueron
+        if let identidad::EstadoIdentidad::Lista { huella, .. } = &self.identidad.estado {
+            self.cercanos.quitar_propio(huella); // Este equipo no es un destino
+        }
         self.recibir.revisar(ui.ctx(), &self.identidad.estado, &self.equipo); // Arranca el receptor y suelta sus avisos
         // Los anuncios llegan por la red sin que nadie mueva el mouse, y egui solo redibuja
         // cuando pasa algo. Mientras se ve Enviar, pedimos un redibujo cada medio segundo
@@ -182,5 +199,9 @@ mod pruebas {
     #[test]
     fn el_nombre_del_equipo_nunca_queda_vacio() {
         assert!(!nombre_equipo().is_empty());
+        assert_ne!(nombre_equipo(), "sin nombre"); // En una computadora normal sí se puede averiguar
+        assert_eq!(limpiar_nombre("MacBook-Air.local\n").as_deref(), Some("MacBook-Air"));
+        assert_eq!(limpiar_nombre("pc-sala\n").as_deref(), Some("pc-sala"));
+        assert_eq!(limpiar_nombre("  \n"), None);
     }
 }

@@ -44,6 +44,12 @@ impl Cercanos {
         // quita repetidos y ordena por IP para que la lista no salte
         descubrimiento::vigentes(&mut self.lista, ahora);
     }
+
+    /// Quita a este mismo equipo: La app se anuncia y escucha a la vez, así que se oye a sí misma.
+    // Se compara la huella de la llave y no la IP, porque una computadora puede tener varias IP
+    pub fn quitar_propio(&mut self, huella_propia: &str) {
+        self.lista.retain(|v| v.anuncio.huella != huella_propia); // retain deja solo los que cumplen
+    }
 }
 
 // `Drop` se ejecuta solo cuando el valor deja de existir (por ejemplo, al cerrar la ventana).
@@ -96,6 +102,21 @@ mod pruebas {
     use tsubakidrop::red::descubrimiento::{codificar, Anuncio, APP};
 
     const HUELLA: &str = "0072 4806 87EF 17FF 7520 6A09 FFB9 F91C";
+
+    #[test]
+    // El propio anuncio se quita de la lista y los de los demás se quedan
+    fn no_se_lista_a_si_mismo() {
+        let vecino = |ultimo: u8, huella: &str| Vecino {
+            ip: Ipv4Addr::new(192, 168, 1, ultimo),
+            anuncio: Anuncio { app: APP.into(), nombre: "equipo".into(), puerto: 7878, huella: huella.into() },
+            visto: Instant::now(),
+        };
+        let otra = "1111 2222 3333 4444 5555 6666 7777 8888";
+        let mut c = Cercanos { rx: None, parar: Arc::new(AtomicBool::new(false)), lista: vec![vecino(1, HUELLA), vecino(2, otra)], error: None };
+        c.quitar_propio(HUELLA);
+        assert_eq!(c.lista.len(), 1);
+        assert_eq!(c.lista[0].anuncio.huella, otra);
+    }
 
     #[test]
     fn un_anuncio_recibido_aparece_en_la_lista() {

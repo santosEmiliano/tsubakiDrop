@@ -2,6 +2,9 @@
 
 use crate::acuse::Acuse; // La respuesta del receptor
 use crate::error::ErrorCanal; // El tipo de error de error.rs
+use crate::red::emparejamiento; // El compromiso y el código de 6 dígitos
+use base64::{engine::general_purpose::STANDARD, Engine}; // Base64 estándar; Engine da encode y decode
+use rand::{rngs::OsRng, RngCore}; // Números al azar del sistema operativo
 use crate::red::servidor::MAX_PAQUETE; // Lo más grande que acepta el receptor en un envío
 use crate::red::PUERTO_SERVIDOR; // El puerto 7878, el que se usa si el destino no trae uno
 use serde::Deserialize; // Para convertir el JSON que llega en un struct
@@ -89,18 +92,38 @@ fn motivo_del_codigo(codigo: u16) -> String {
     }
 }
 
-// Lee el acuse del cuerpo de la respuesta, con tope de tamaño
-fn leer_acuse(respuesta: ureq::Response) -> Result<Acuse, ErrorCanal> {
+// Lee el cuerpo de una respuesta sin pasar de `maximo` bytes
+// take corta la lectura: un receptor malicioso no puede llenarnos la memoria con una respuesta enorme
+fn leer_limitado(respuesta: ureq::Response, maximo: u64) -> Result<Vec<u8>, ErrorCanal> {
     let mut cuerpo = Vec::new();
     respuesta
         .into_reader()
-        .take(MAX_ACUSE + 1)
+        .take(maximo + 1) // Uno de más, para notar si había más de lo permitido
         .read_to_end(&mut cuerpo)
         .map_err(|e| ErrorCanal::Red(format!("se cortó la respuesta del receptor: {e}")))?;
-    if cuerpo.len() as u64 > MAX_ACUSE {
-        return Err(ErrorCanal::Formato("el acuse del receptor es demasiado grande".to_string()));
+    if cuerpo.len() as u64 > maximo {
+        return Err(ErrorCanal::Formato("la respuesta del receptor es demasiado grande".to_string()));
     }
+    Ok(cuerpo)
+}
+
+// Lee el acuse del cuerpo de la respuesta
+fn leer_acuse(respuesta: ureq::Response) -> Result<Acuse, ErrorCanal> {
+    let cuerpo = leer_limitado(respuesta, MAX_ACUSE)?;
     serde_json::from_slice(&cuerpo).map_err(|_| ErrorCanal::Formato("el receptor no respondió con un acuse".to_string()))
+}
+
+// Los errores del emparejamiento, en palabras de una persona
+fn error_de_emparejamiento(error: ureq::Error) -> ErrorCanal {
+    match error {
+        ureq::Error::Status(403, _) => ErrorCanal::Red(
+            "el receptor no confirmó el emparejamiento (403): la persona dijo que no, no contestó o algo no coincidió".to_string(),
+        ),
+        ureq::Error::Status(404 | 409, _) => {
+            ErrorCanal::Red("el emparejamiento venció o fue reemplazado: hay que empezar de nuevo".to_string())
+        }
+        otro => error_de_red(otro),
+    }
 }
 
 // Un lector que envuelve al archivo y va avisando cuántos bytes se han leído (y por tanto enviado)
@@ -176,6 +199,38 @@ fn destino_invalido(destino: &str) -> ErrorCanal {
     ErrorCanal::Formato(format!("destino inválido: «{recortado}», se esperaba una IP como 192.168.1.5 o 192.168.1.5:7878"))
 }
 
+// Lo que contesta POST /emparejar/inicio
+#[derive(Deserialize)]
+struct RespuestaInicio {
+    sesion: String,
+    pem: String,
+    nonce: String, // 32 bytes en base64
+}
+
+/// Un emparejamiento a medias: falta que la persona teclee el código y confirmar.
+// El código es privado a propósito: la pantalla del emisor no puede mostrarlo, solo comparar lo que se teclea
+// con él. Así la persona está obligada a mirar la pantalla del receptor
+pub struct EmparejamientoPendiente {
+    /// La llave del receptor que quedó emparejada. Los envíos deben cifrarse con ESTA, no con otra pedida después
+    pub pem_receptor: String,
+    sesion: String,
+    codigo: String,
+    texto: Vec<u8>,
+}
+
+impl EmparejamientoPendiente {
+    /// ¿Lo que tecleó la persona es el código que muestra el receptor? Se ignoran los espacios ("318 963")
+    pub fn codigo_coincide(&self, tecleado: &str) -> bool {
+        let limpio: String = tecleado.chars().filter(|c| !c.is_whitespace()).collect();
+        limpio == self.codigo
+    }
+
+    /// Los bytes que el emisor firma con su llave privada para confirmar (con rsa_llaves::firmar_pss).
+    pub fn texto_a_firmar(&self) -> &[u8] {
+        &self.texto
+    }
+}
+
 // El emisor del lado de la red
 pub struct Cliente {
     agente: ureq::Agent, // El que hace las peticiones HTTP; guarda los tiempos límite y el proxy
@@ -217,16 +272,7 @@ impl Cliente { // Métodos del cliente
         let respuesta = self.agente.get(&url).call().map_err(error_de_red)?; // ? sale con el error si falló
         exigir_codigo(&respuesta, 200)?; // Los 4xx y 5xx ya llegaron como error; esto atrapa lo demás (un 302...)
 
-        // take corta la lectura: un receptor malicioso no puede llenarnos la memoria con una respuesta enorme
-        let mut cuerpo = Vec::new();
-        respuesta
-            .into_reader()
-            .take(MAX_RESPUESTA_LLAVE + 1)
-            .read_to_end(&mut cuerpo)
-            .map_err(|e| ErrorCanal::Red(format!("se cortó la respuesta del receptor: {e}")))?;
-        if cuerpo.len() as u64 > MAX_RESPUESTA_LLAVE {
-            return Err(ErrorCanal::Formato("la respuesta del receptor es demasiado grande".to_string()));
-        }
+        let cuerpo = leer_limitado(respuesta, MAX_RESPUESTA_LLAVE)?;
 
         let llave: RespuestaLlave = serde_json::from_slice(&cuerpo)
             .map_err(|_| ErrorCanal::Formato("el receptor no respondió con una llave pública".to_string()))?;
@@ -259,6 +305,58 @@ impl Cliente { // Métodos del cliente
             .send_string(&cuerpo) // Manda el texto como cuerpo (con su Content-Length)
             .map_err(error_de_red)?;
         exigir_codigo(&respuesta, 202) // El resultado de esta función es el de la revisión: Ok(()) o el error
+    }
+
+    /// Pasos 1 y 2 del emparejamiento: intercambia las llaves y los números al azar.
+    /// Al volver, el receptor ya está mostrando su código de 6 dígitos.
+    pub fn iniciar_emparejamiento(&self, destino: &str, mi_pem: &str) -> Result<EmparejamientoPendiente, ErrorCanal> {
+        let url_inicio = url(destino, "/emparejar/inicio")?;
+        let url_revelar = url(destino, "/emparejar/revelar")?;
+
+        // Nuestro número al azar: primero se manda solo su hash (compromiso) y después el número
+        let mut nonce = [0u8; 32];
+        OsRng.fill_bytes(&mut nonce);
+        let inicio = serde_json::json!({ "pem": mi_pem, "compromiso": hex::encode(emparejamiento::compromiso(&nonce)) });
+        let respuesta = self.agente.post(&url_inicio).send_string(&inicio.to_string()).map_err(error_de_emparejamiento)?;
+        exigir_codigo(&respuesta, 200)?;
+
+        let cuerpo = leer_limitado(respuesta, MAX_RESPUESTA_LLAVE)?;
+        let invalida = || ErrorCanal::Formato("el receptor contestó mal al emparejamiento".to_string()); // Un closure
+        let datos: RespuestaInicio = serde_json::from_slice(&cuerpo).map_err(|_| invalida())?;
+        if !datos.pem.starts_with("-----BEGIN PUBLIC KEY-----") {
+            return Err(invalida());
+        }
+        // ok_or_else convierte un Option en Result: si es None, usa el error de invalida
+        let nonce_receptor = STANDARD
+            .decode(&datos.nonce)
+            .ok()
+            .and_then(|v| <[u8; 32]>::try_from(v).ok())
+            .ok_or_else(invalida)?;
+
+        // Solo ahora, con el número del receptor en la mano, se revela el nuestro
+        let revelar = serde_json::json!({ "sesion": datos.sesion, "nonce": STANDARD.encode(nonce) });
+        let respuesta = self.agente.post(&url_revelar).send_string(&revelar.to_string()).map_err(error_de_emparejamiento)?;
+        exigir_codigo(&respuesta, 200)?;
+
+        Ok(EmparejamientoPendiente {
+            codigo: emparejamiento::codigo(mi_pem, &datos.pem, &nonce, &nonce_receptor),
+            texto: emparejamiento::texto_a_firmar(mi_pem, &datos.pem, &nonce, &nonce_receptor),
+            sesion: datos.sesion,
+            pem_receptor: datos.pem,
+        })
+    }
+
+    /// Paso 3: tras teclear el código correcto, manda la firma y espera a que la persona del receptor confirme.
+    pub fn confirmar_emparejamiento(
+        &self,
+        destino: &str,
+        pendiente: &EmparejamientoPendiente,
+        firma: &[u8],
+    ) -> Result<(), ErrorCanal> {
+        let url = url(destino, "/emparejar/confirmar")?;
+        let cuerpo = serde_json::json!({ "sesion": pendiente.sesion, "firma": STANDARD.encode(firma) });
+        let respuesta = self.agente.post(&url).send_string(&cuerpo.to_string()).map_err(error_de_emparejamiento)?;
+        exigir_codigo(&respuesta, 200)
     }
 
     // POST /mensaje: manda el paquete leyéndolo del disco y devuelve el acuse
@@ -948,5 +1046,162 @@ mod pruebas { // Solo se compila al correr los tests
         assert_eq!(medidor.0.load(Ordering::SeqCst), total);
         assert!(crecimiento_mb < 150, "la memoria subió {crecimiento_mb} MB");
         servidor.detener();
+    }
+
+    // ---- Emparejamiento de punta a punta ----
+
+    use crate::cripto::rsa_llaves::{self, Identidad};
+
+    // Las llaves del emisor, generadas una sola vez para todas las pruebas
+    fn emisor() -> &'static Identidad {
+        static EMISOR: std::sync::OnceLock<Identidad> = std::sync::OnceLock::new();
+        EMISOR.get_or_init(|| {
+            let dir = std::env::temp_dir().join(format!("tsubakidrop-emisor-{}", uuid::Uuid::new_v4()));
+            let nueva = Identidad::cargar_o_generar(&dir).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            nueva
+        })
+    }
+
+    fn pem_emisor() -> String {
+        rsa_llaves::publica_a_pem(&emisor().publica).unwrap()
+    }
+
+    fn firmar(texto: &[u8]) -> Vec<u8> {
+        rsa_llaves::firmar_pss(&emisor().privada, texto).unwrap()
+    }
+
+    // El código que el receptor muestra en pantalla (viene en el aviso Emparejando)
+    fn codigo_en_pantalla(rx: &std::sync::mpsc::Receiver<AvisoServidor>) -> String {
+        match rx.recv_timeout(Duration::from_secs(3)).unwrap() {
+            AvisoServidor::Emparejando { codigo, .. } => codigo,
+            _ => panic!("se esperaba Emparejando"),
+        }
+    }
+
+    // La persona del receptor: contesta `decision` cuando le piden confirmar
+    fn persona(rx: std::sync::mpsc::Receiver<AvisoServidor>, decision: bool) -> JoinHandle<String> {
+        thread::spawn(move || match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            AvisoServidor::ConfirmarEmparejamiento { pem_emisor, responder, .. } => {
+                responder.send(decision).unwrap();
+                pem_emisor
+            }
+            _ => panic!("se esperaba ConfirmarEmparejamiento"),
+        })
+    }
+
+    #[test]
+    // Camino completo contra el servidor real: los dos lados obtienen el mismo código y el emisor queda aprobado
+    fn emparejamiento_completo() {
+        let (servidor, direccion, rx) = servidor_real();
+        let cliente = Cliente::nuevo(None).unwrap();
+        let pendiente = cliente.iniciar_emparejamiento(&direccion, &pem_emisor()).unwrap();
+        assert_eq!(pendiente.pem_receptor, PEM_OK);
+
+        let mostrado = codigo_en_pantalla(&rx);
+        assert!(pendiente.codigo_coincide(&mostrado));
+        assert!(pendiente.codigo_coincide(&format!(" {} {} ", &mostrado[..3], &mostrado[3..])));
+        let otro = format!("{:06}", (mostrado.parse::<u32>().unwrap() + 1) % 1_000_000);
+        assert!(!pendiente.codigo_coincide(&otro));
+        assert!(!pendiente.codigo_coincide(""));
+        assert!(!pendiente.codigo_coincide(&mostrado[..5]));
+
+        let persona = persona(rx, true);
+        cliente.confirmar_emparejamiento(&direccion, &pendiente, &firmar(pendiente.texto_a_firmar())).unwrap();
+        assert_eq!(persona.join().unwrap(), pem_emisor()); // El receptor aprobó justo nuestra llave
+        servidor.detener();
+    }
+
+    const PEM_ATACANTE: &str = "-----BEGIN PUBLIC KEY-----\natacante\n-----END PUBLIC KEY-----\n";
+
+    // Un atacante en medio: reenvía al receptor real las dos peticiones (inicio y revelar) y, al pasar,
+    // cambia una llave por la suya. `cambiar_la_del_emisor` elige cuál. Devuelve su dirección
+    fn atacante_en_medio(receptor: String, cambiar_la_del_emisor: bool) -> String {
+        let atacante = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let direccion = atacante.server_addr().to_ip().unwrap().to_string();
+        thread::spawn(move || {
+            for mut peticion in atacante.incoming_requests().take(2) {
+                let ruta = peticion.url().to_string();
+                let mut cuerpo: serde_json::Value = serde_json::from_reader(peticion.as_reader()).unwrap();
+                if cambiar_la_del_emisor && ruta == "/emparejar/inicio" {
+                    cuerpo["pem"] = PEM_ATACANTE.into();
+                }
+                let respuesta = ureq::post(&format!("http://{receptor}{ruta}")).send_string(&cuerpo.to_string()).unwrap();
+                let mut texto = respuesta.into_string().unwrap();
+                if !cambiar_la_del_emisor && ruta == "/emparejar/inicio" {
+                    let mut json: serde_json::Value = serde_json::from_str(&texto).unwrap();
+                    json["pem"] = PEM_ATACANTE.into();
+                    texto = json.to_string();
+                }
+                peticion.respond(tiny_http::Response::from_string(texto)).unwrap();
+            }
+        });
+        direccion
+    }
+
+    #[test]
+    // Si alguien cambia cualquiera de las dos llaves en el camino, lo que muestra el receptor no coincide
+    // con lo que calculó el emisor, y la persona no puede completar el emparejamiento
+    fn un_atacante_en_medio_se_nota_en_el_codigo() {
+        for cambiar_la_del_emisor in [true, false] {
+            let (servidor, direccion, rx) = servidor_real();
+            let en_medio = atacante_en_medio(direccion, cambiar_la_del_emisor);
+            let pendiente = Cliente::nuevo(None).unwrap().iniciar_emparejamiento(&en_medio, &pem_emisor()).unwrap();
+            let mostrado = codigo_en_pantalla(&rx);
+            assert!(!pendiente.codigo_coincide(&mostrado), "cambiando la del emisor: {cambiar_la_del_emisor}");
+            servidor.detener();
+        }
+    }
+
+    #[test]
+    // Si la persona del receptor dice que no, o la firma no es buena, el emisor recibe un error claro
+    fn emparejamiento_rechazado() {
+        for (firma_buena, decision) in [(true, false), (false, true)] {
+            let (servidor, direccion, rx) = servidor_real();
+            let cliente = Cliente::nuevo(None).unwrap();
+            let pendiente = cliente.iniciar_emparejamiento(&direccion, &pem_emisor()).unwrap();
+            codigo_en_pantalla(&rx);
+            let firma = if firma_buena { firmar(pendiente.texto_a_firmar()) } else { firmar(b"otra cosa") };
+            if firma_buena {
+                persona(rx, decision);
+            }
+            match cliente.confirmar_emparejamiento(&direccion, &pendiente, &firma) {
+                Err(ErrorCanal::Red(m)) => assert!(m.contains("403"), "mensaje: {m}"),
+                otra => panic!("se esperaba error, llegó {:?}", otra.map(|_| ())),
+            }
+            servidor.detener();
+        }
+    }
+
+    #[test]
+    // Si otro empieza a emparejarse en medio, el primero se entera de que su sesión ya no vale
+    fn un_emparejamiento_reemplazado_avisa() {
+        let (servidor, direccion, _rx) = servidor_real();
+        let cliente = Cliente::nuevo(None).unwrap();
+        let primero = cliente.iniciar_emparejamiento(&direccion, &pem_emisor()).unwrap();
+        cliente.iniciar_emparejamiento(&direccion, &pem_emisor()).unwrap();
+        match cliente.confirmar_emparejamiento(&direccion, &primero, &firmar(primero.texto_a_firmar())) {
+            Err(ErrorCanal::Red(m)) => assert!(m.contains("reemplazado"), "mensaje: {m}"),
+            otra => panic!("se esperaba error, llegó {otra:?}"),
+        }
+        servidor.detener();
+    }
+
+    #[test]
+    // Respuestas mal formadas del receptor se rechazan, y un destino inválido no toca la red
+    fn emparejamiento_con_respuestas_malas() {
+        let nonce = STANDARD.encode([1u8; 32]);
+        for cuerpo in [
+            "hola".to_string(),
+            serde_json::json!({ "sesion": "s", "pem": "no es pem", "nonce": nonce }).to_string(),
+            serde_json::json!({ "sesion": "s", "pem": PEM_OK, "nonce": "YWJj" }).to_string(),
+        ] {
+            let (direccion, hilo) = servidor_falso(http_200(&cuerpo));
+            let r = Cliente::nuevo(None).unwrap().iniciar_emparejamiento(&direccion, PEM_OK);
+            assert!(matches!(r, Err(ErrorCanal::Formato(_))), "cuerpo: {cuerpo}");
+            hilo.join().unwrap();
+        }
+        let r = Cliente::nuevo(None).unwrap().iniciar_emparejamiento("equipo.local", PEM_OK);
+        assert!(matches!(r, Err(ErrorCanal::Formato(_))));
     }
 }

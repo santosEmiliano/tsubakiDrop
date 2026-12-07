@@ -103,6 +103,11 @@ impl Cliente {
     pub fn obtener_llave(&self, destino: &str) -> Result<(String, String), ErrorCanal>;
     pub fn registrar(&self, destino: &str, pem: &str) -> Result<(), ErrorCanal>;
     pub fn enviar(&self, destino: &str, cuerpo: &Path) -> Result<Acuse, ErrorCanal>;
+    // Igual que enviar, avisando (hechos, total) cada MiB y al terminar
+    pub fn enviar_con_avance(&self, destino: &str, cuerpo: &Path, avisar: &mut dyn FnMut(u64, u64)) -> Result<Acuse, ErrorCanal>;
+    // Emparejamiento (ver abajo)
+    pub fn iniciar_emparejamiento(&self, destino: &str, mi_pem: &str) -> Result<EmparejamientoPendiente, ErrorCanal>;
+    pub fn confirmar_emparejamiento(&self, destino: &str, pendiente: &EmparejamientoPendiente, firma: &[u8]) -> Result<(), ErrorCanal>;
 }
 pub fn obtener_mac(ip: Ipv4Addr) -> Option<String>; // Windows y macOS
 ```
@@ -130,7 +135,7 @@ pub fn verificar_pss(p: &RsaPublicKey, datos: &[u8], firma: &[u8]) -> Result<(),
 `ErrorCanal`: `Cripto`, `Formato`, `Red`, `Io` (cada una con su mensaje) y `Validacion { paso, motivo }`.
 
 ## Avisos hacia la interfaz
-Los flujos reciben `avisar: &mut dyn FnMut(Avance)`, donde `Avance` es `Paso(Evento)` o `Bytes { hechos, total }`. El servidor manda `AvisoServidor` por un canal: `Solicitud`, `RegistroPendiente`, `Recibiendo` y `Error`. Las firmas completas están en el código.
+Los flujos reciben `avisar: &mut dyn FnMut(Avance)`, donde `Avance` es `Paso(Evento)` o `Bytes { hechos, total }`. El servidor manda `AvisoServidor` por un canal: `Solicitud`, `RegistroPendiente`, `Recibiendo`, `Emparejando`, `ConfirmarEmparejamiento` y `Error`. Las firmas completas están en el código.
 
 La fecha del paquete se acepta con hasta 30 minutos de diferencia contra el momento en que empezó la recepción.
 
@@ -146,3 +151,10 @@ La fecha del paquete se acepta con hasta 30 minutos de diferencia contra el mome
 5. `POST /emparejar/confirmar` `{sesion, firma}`, y la persona del receptor también confirma. `firma` es la del emisor sobre el mismo texto del paso 3.
 
 Nonces de 32 bytes.
+
+Respuestas y reglas:
+- `compromiso` va en hexadecimal; los nonces y la firma, en base64.
+- Las tres rutas responden `200` si todo va bien. `400` datos mal formados, `403` compromiso o firma que no coinciden, o la persona no confirmó, `404` sesión desconocida o vencida, `409` paso fuera de orden.
+- El receptor guarda una sola sesión a la vez (una nueva reemplaza a la anterior), vence a los 5 minutos y cada paso se intenta una vez.
+- Al revelar, el servidor avisa `Emparejando { ip, pem_emisor, codigo }`; al confirmar, `ConfirmarEmparejamiento { ip, pem_emisor, codigo, responder }`. Si la persona acepta, la interfaz del receptor aprueba `pem_emisor` en su registro de emisores.
+- En el emisor, `EmparejamientoPendiente` no muestra el código: `codigo_coincide(tecleado)` lo compara, `texto_a_firmar()` da los bytes que se firman con `firmar_pss`, y los envíos se cifran con su `pem_receptor`.

@@ -294,6 +294,8 @@ impl Hilo {
                 Err(e) => self.avisar(Aviso::Error(format!("llegó un registro con una llave que no se puede leer: {e}"))),
             },
             AvisoServidor::Recibiendo { hechos, total } => self.avisar(Aviso::Avance(Avance::Bytes { hechos, total })),
+            AvisoServidor::Emparejando { .. } => {} // Pendiente: mostrar el código de emparejamiento (issue #12)
+            AvisoServidor::ConfirmarEmparejamiento { .. } => {} // Pendiente: al ignorarlo, el servidor lo rechaza
             AvisoServidor::Error(motivo) => {
                 self.respuesta = None; // Si había una solicitud esperando, el servidor ya la rechazó
                 // Si la persona acaba de rechazar, el aviso "envío rechazado por la persona" no es un error

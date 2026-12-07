@@ -3,16 +3,20 @@
 use crate::acuse::Acuse; // La respuesta que se devuelve al emisor
 use crate::error::ErrorCanal; // El tipo de error de error.rs
 use crate::paquete::{Encabezado, MAX_CONTENIDO, MAX_ENCABEZADO, TAM_BLOQUE, TAM_ETIQUETA}; // Medidas y encabezado del paquete
+use crate::red::emparejamiento; // El compromiso y el código de 6 dígitos
+use base64::{engine::general_purpose::STANDARD, Engine}; // Base64 estándar; Engine da encode y decode
+use rand::{rngs::OsRng, RngCore}; // OsRng: números al azar del sistema operativo, aptos para criptografía
+use subtle::ConstantTimeEq; // ct_eq: compara sin que el tiempo que tarda delate dónde difieren
 use serde::Deserialize; // Para deserializar yconvertir el JSON que llega en un struct
 use std::fs::{self, File}; // File: un archivo abierto; fs: operaciones como borrar un archivo
 use std::io::{self, Read, Write}; // Read y Write: los traits para leer y escribir bytes (archivo, red...)
 use std::path::{Path, PathBuf}; // Rutas de archivos; PathBuf es una ruta que se puede guardar y modificar
 use std::sync::mpsc::{channel, Sender}; // Sender: extremo de un canal para mandar avisos a otro hilo
-use std::sync::Arc; // Arc: un dato compartido entre hilos
+use std::sync::{Arc, Mutex}; // Arc: un dato compartido entre hilos; Mutex: candado para que solo un hilo lo toque a la vez
 // Tipos del crate tiny_http, incluyen el encabezado HTTP, método (GET, POST...) y respuesta
 use tiny_http::{Header, Method, Response};
 use std::thread::{self, JoinHandle}; // thread: sirve para crear hilos. JoinHandle para esperar a que uno termine
-use std::time::Duration; // Duration: un lapso de tiempo
+use std::time::{Duration, Instant}; // Duration: un lapso de tiempo; Instant: un momento en el reloj
 
 const MAX_REGISTRO: usize = 16 * 1024; // 16 KiB: una llave RSA de 3072 bits en PEM mide ~0.7 KiB
 
@@ -23,6 +27,22 @@ pub const MAX_PAQUETE: u64 = MAX_CONTENIDO
     + MAX_ENCABEZADO as u64
     + (MAX_CONTENIDO / TAM_BLOQUE as u64 + 1) * TAM_ETIQUETA as u64
     + 64 * 1024;
+
+// Cuánto dura un emparejamiento a medias antes de olvidarse: tiempo de sobra para que alguien teclee el código
+const VIDA_SESION: Duration = Duration::from_secs(5 * 60);
+
+// Un emparejamiento en marcha
+struct Sesion {
+    id: String,
+    pem_emisor: String,
+    compromiso: [u8; 32],           // SHA-256 del número del emisor, recibido antes de verlo
+    nonce_receptor: [u8; 32],       // Nuestro número al azar
+    nonce_emisor: Option<[u8; 32]>, // Some cuando el emisor ya lo reveló y coincidió
+    creada: Instant,
+}
+
+// Solo se guarda un emparejamiento a la vez: uno nuevo reemplaza al anterior, así nadie puede llenar la memoria
+type SesionActual = Mutex<Option<Sesion>>;
 
 // Lo que el servidor le pide al receptor. Así el servidor no necesita saber de criptografía
 pub trait Manejador: Send + Sync {
@@ -40,6 +60,11 @@ pub enum AvisoServidor {
     Solicitud { ip: String, huella_emisor: Option<String>, tamano: u64, responder: Sender<bool> },
     RegistroPendiente { pem: String }, // Un emisor quiere registrarse
     Recibiendo { hechos: u64, total: u64 }, // Avance de la descarga
+    // Un emisor reveló su número: hay que mostrar este código para que lo teclee allá
+    Emparejando { ip: String, pem_emisor: String, codigo: String },
+    // El emisor ya tecleó el código y firmó: la persona confirma por `responder`. Si dice que sí,
+    // la interfaz debe aprobar la llave `pem_emisor`, igual que en un registro
+    ConfirmarEmparejamiento { ip: String, pem_emisor: String, codigo: String, responder: Sender<bool> },
     Error(String), // Algo salió mal
 }
 
@@ -64,6 +89,7 @@ impl Servidor { // Métodos del servidor
         let http = tiny_http::Server::http(direccion).map_err(|e| ErrorCanal::Red(e.to_string()))?;
         let http = Arc::new(http);
         let para_el_hilo = Arc::clone(&http);
+        let sesion: Arc<SesionActual> = Arc::new(Mutex::new(None)); // El emparejamiento en marcha, si hay
 
         let hilo = thread::spawn(move || {
             // incoming_requests() entrega peticiones una por una y termina cuando se apaga el servidor
@@ -71,7 +97,8 @@ impl Servidor { // Métodos del servidor
                 // Un hilo por petición, así, si una espera 60 s a que la persona acepte, las demás no se congelan
                 let manejador = Arc::clone(&manejador);
                 let avisos = avisos.clone();
-                thread::spawn(move || atender(peticion, manejador, avisos, espera));
+                let sesion = Arc::clone(&sesion);
+                thread::spawn(move || atender(peticion, manejador, avisos, sesion, espera));
             }
         });
 
@@ -96,6 +123,7 @@ fn atender(
     peticion: tiny_http::Request,
     manejador: Arc<dyn Manejador>,
     avisos: Sender<AvisoServidor>,
+    sesion: Arc<SesionActual>,
     espera: Duration,
 ) {
     let metodo = peticion.method().clone();
@@ -107,6 +135,11 @@ fn atender(
     match (metodo, ruta.as_str()) {
         (Method::Get, "/llave-publica") => llave_publica(peticion, manejador.as_ref()),
         (Method::Post, "/registro") => registro(peticion, &avisos),
+        (Method::Post, "/emparejar/inicio") => emparejar_inicio(peticion, manejador.as_ref(), &avisos, &sesion),
+        (Method::Post, "/emparejar/revelar") => emparejar_revelar(peticion, manejador.as_ref(), &avisos, &sesion),
+        (Method::Post, "/emparejar/confirmar") => {
+            emparejar_confirmar(peticion, manejador.as_ref(), &avisos, &sesion, espera)
+        }
         (Method::Post, "/mensaje") => mensaje(peticion, manejador.as_ref(), &avisos, espera),
         _ => responder_vacio(peticion, 404), // Ruta o método desconocido
     }
@@ -155,6 +188,230 @@ fn registro(mut peticion: tiny_http::Request, avisos: &Sender<AvisoServidor>) {
     responder_vacio(peticion, 202); // 202 Accepted: recibido, falta que una persona lo apruebe
 }
 
+// Lo que trae POST /emparejar/inicio
+#[derive(Deserialize)]
+struct PeticionInicio {
+    pem: String,
+    compromiso: String, // SHA-256 en hexadecimal
+}
+
+// Lo que trae POST /emparejar/revelar
+#[derive(Deserialize)]
+struct PeticionRevelar {
+    sesion: String,
+    nonce: String, // 32 bytes en base64
+}
+
+// Paso 1 del emparejamiento: el emisor manda su llave y el compromiso; se le contesta con nuestra llave,
+// un número al azar nuestro y el identificador de la sesión
+fn emparejar_inicio(
+    mut peticion: tiny_http::Request,
+    manejador: &dyn Manejador,
+    avisos: &Sender<AvisoServidor>,
+    sesion: &SesionActual,
+) {
+    let cuerpo = match leer_cuerpo(&mut peticion, MAX_REGISTRO) {
+        Ok(bytes) => bytes,
+        Err(codigo) => return responder_vacio(peticion, codigo),
+    };
+    let pedido: PeticionInicio = match serde_json::from_slice(&cuerpo) {
+        Ok(p) => p,
+        Err(_) => return rechazar(peticion, avisos, 400, "emparejamiento con JSON inválido"),
+    };
+    if !pedido.pem.starts_with("-----BEGIN PUBLIC KEY-----") {
+        return rechazar(peticion, avisos, 400, "emparejamiento sin una llave pública en PEM");
+    }
+    // and_then encadena: solo si el hexadecimal se pudo leer, se intenta convertir a exactamente 32 bytes
+    let compromiso = match hex::decode(&pedido.compromiso).ok().and_then(|v| <[u8; 32]>::try_from(v).ok()) {
+        Some(c) => c,
+        None => return rechazar(peticion, avisos, 400, "emparejamiento con un compromiso inválido"),
+    };
+
+    let mut nonce_receptor = [0u8; 32];
+    OsRng.fill_bytes(&mut nonce_receptor); // Llena el arreglo con bytes al azar
+    let id = uuid::Uuid::new_v4().to_string();
+
+    // lock() pide el candado; into_inner usa el dato aunque otro hilo haya fallado teniéndolo
+    // El * escribe dentro del candado: la sesión anterior, si había, se descarta
+    *sesion.lock().unwrap_or_else(|e| e.into_inner()) = Some(Sesion {
+        id: id.clone(),
+        pem_emisor: pedido.pem,
+        compromiso,
+        nonce_receptor,
+        nonce_emisor: None,
+        creada: Instant::now(),
+    });
+
+    let (pem, _huella) = manejador.llave_publica();
+    responder_json(peticion, 200, serde_json::json!({ "sesion": id, "pem": pem, "nonce": STANDARD.encode(nonce_receptor) }));
+}
+
+// Paso 2: el emisor revela su número. Si coincide con el compromiso, ya se puede calcular el código
+fn emparejar_revelar(
+    mut peticion: tiny_http::Request,
+    manejador: &dyn Manejador,
+    avisos: &Sender<AvisoServidor>,
+    sesion: &SesionActual,
+) {
+    let cuerpo = match leer_cuerpo(&mut peticion, MAX_REGISTRO) {
+        Ok(bytes) => bytes,
+        Err(codigo) => return responder_vacio(peticion, codigo),
+    };
+    let pedido: PeticionRevelar = match serde_json::from_slice(&cuerpo) {
+        Ok(p) => p,
+        Err(_) => return rechazar(peticion, avisos, 400, "revelación con JSON inválido"),
+    };
+    let nonce_emisor = match STANDARD.decode(&pedido.nonce).ok().and_then(|v| <[u8; 32]>::try_from(v).ok()) {
+        Some(n) => n,
+        None => return rechazar(peticion, avisos, 400, "revelación con un número inválido"),
+    };
+    let (pem_receptor, _huella) = manejador.llave_publica();
+
+    // El candado se toma solo dentro de este bloque: al cerrar la llave se suelta, antes de responder por la red
+    let resultado = {
+        let mut guardada = sesion.lock().unwrap_or_else(|e| e.into_inner());
+        revelar(&mut guardada, &pedido.sesion, nonce_emisor, &pem_receptor)
+    };
+    match resultado {
+        Ok((pem_emisor, codigo)) => {
+            let ip = ip_de(&peticion);
+            if avisos.send(AvisoServidor::Emparejando { ip, pem_emisor, codigo }).is_err() {
+                return responder_vacio(peticion, 503); // Sin interfaz no hay quién vea el código
+            }
+            responder_vacio(peticion, 200);
+        }
+        Err((codigo, motivo)) => rechazar(peticion, avisos, codigo, motivo),
+    }
+}
+
+// Lo que trae POST /emparejar/confirmar
+#[derive(Deserialize)]
+struct PeticionConfirmar {
+    sesion: String,
+    firma: String, // En base64
+}
+
+// Lo que hace falta de una sesión para pedir la confirmación
+struct PorConfirmar {
+    pem_emisor: String,
+    codigo: String,
+}
+
+// Paso 3: el emisor tecleó el código y manda su firma. Si la firma es buena, la persona del receptor
+// tiene la última palabra
+fn emparejar_confirmar(
+    mut peticion: tiny_http::Request,
+    manejador: &dyn Manejador,
+    avisos: &Sender<AvisoServidor>,
+    sesion: &SesionActual,
+    espera: Duration,
+) {
+    let cuerpo = match leer_cuerpo(&mut peticion, MAX_REGISTRO) {
+        Ok(bytes) => bytes,
+        Err(codigo) => return responder_vacio(peticion, codigo),
+    };
+    let pedido: PeticionConfirmar = match serde_json::from_slice(&cuerpo) {
+        Ok(p) => p,
+        Err(_) => return rechazar(peticion, avisos, 400, "confirmación con JSON inválido"),
+    };
+    let firma = match STANDARD.decode(&pedido.firma) {
+        Ok(f) => f,
+        Err(_) => return rechazar(peticion, avisos, 400, "confirmación con una firma que no es base64"),
+    };
+    let (pem_receptor, _huella) = manejador.llave_publica();
+
+    let resultado = {
+        let mut guardada = sesion.lock().unwrap_or_else(|e| e.into_inner());
+        confirmar(&mut guardada, &pedido.sesion, &firma, &pem_receptor)
+    }; // El candado se suelta aquí: no se queda tomado mientras la persona decide
+    let pendiente = match resultado {
+        Ok(p) => p,
+        Err((codigo, motivo)) => return rechazar(peticion, avisos, codigo, motivo),
+    };
+
+    // Igual que con un envío: un canal de un solo uso para la respuesta de la persona
+    let (tx, rx) = channel::<bool>();
+    let aviso = AvisoServidor::ConfirmarEmparejamiento {
+        ip: ip_de(&peticion),
+        pem_emisor: pendiente.pem_emisor,
+        codigo: pendiente.codigo,
+        responder: tx,
+    };
+    if avisos.send(aviso).is_err() {
+        return responder_vacio(peticion, 503);
+    }
+    match rx.recv_timeout(espera) {
+        Ok(true) => responder_vacio(peticion, 200),
+        _ => rechazar(peticion, avisos, 403, "el emparejamiento no se confirmó en el receptor"),
+    }
+}
+
+// La decisión de la confirmación, sin red. La sesión se usa una sola vez: con firma buena o mala, se descarta
+fn confirmar(
+    guardada: &mut Option<Sesion>,
+    id: &str,
+    firma: &[u8],
+    pem_receptor: &str,
+) -> Result<PorConfirmar, (u16, &'static str)> {
+    let nonce_emisor = match guardada {
+        Some(s) if s.id == id && vigente(s.creada, Instant::now()) => s.nonce_emisor,
+        _ => return Err((404, "emparejamiento desconocido o vencido")),
+    };
+    let Some(nonce_emisor) = nonce_emisor else {
+        return Err((409, "falta revelar el número antes de confirmar"));
+    };
+    // take() saca la sesión y deja None en su lugar: ya no se puede volver a usar
+    let Some(usada) = guardada.take() else {
+        return Err((404, "emparejamiento desconocido o vencido"));
+    };
+
+    let texto = emparejamiento::texto_a_firmar(&usada.pem_emisor, pem_receptor, &nonce_emisor, &usada.nonce_receptor);
+    if !emparejamiento::firma_valida(&usada.pem_emisor, &texto, firma) {
+        return Err((403, "la firma del emparejamiento no es válida: posible manipulación"));
+    }
+    let codigo = emparejamiento::codigo(&usada.pem_emisor, pem_receptor, &nonce_emisor, &usada.nonce_receptor);
+    Ok(PorConfirmar { pem_emisor: usada.pem_emisor, codigo })
+}
+
+// La decisión de la revelación, sin red: devuelve (llave del emisor, código) o (código HTTP, motivo)
+// &mut Option<Sesion>: puede modificar la sesión guardada, o borrarla
+fn revelar(
+    guardada: &mut Option<Sesion>,
+    id: &str,
+    nonce_emisor: [u8; 32],
+    pem_receptor: &str,
+) -> Result<(String, String), (u16, &'static str)> {
+    // match con condición (if): la sesión debe existir, ser la que piden y no haber vencido
+    let actual = match guardada {
+        Some(s) if s.id == id && vigente(s.creada, Instant::now()) => s,
+        _ => return Err((404, "emparejamiento desconocido o vencido")),
+    };
+    if actual.nonce_emisor.is_some() {
+        return Err((409, "ese emparejamiento ya se había revelado")); // Solo hay un intento por sesión
+    }
+    // Se compara en tiempo constante, como todos los hashes del proyecto
+    if !bool::from(emparejamiento::compromiso(&nonce_emisor).ct_eq(&actual.compromiso)) {
+        *guardada = None; // Hizo trampa o alguien alteró el mensaje: la sesión se destruye
+        return Err((403, "el número revelado no coincide con el compromiso: posible manipulación"));
+    }
+    actual.nonce_emisor = Some(nonce_emisor);
+    let codigo = emparejamiento::codigo(&actual.pem_emisor, pem_receptor, &nonce_emisor, &actual.nonce_receptor);
+    Ok((actual.pem_emisor.clone(), codigo))
+}
+
+// ¿La sesión sigue dentro de su tiempo de vida?
+fn vigente(creada: Instant, ahora: Instant) -> bool {
+    ahora.duration_since(creada) < VIDA_SESION
+}
+
+// La IP de quien hizo la petición, para mostrarla
+fn ip_de(peticion: &tiny_http::Request) -> String {
+    match peticion.remote_addr() {
+        Some(direccion) => direccion.ip().to_string(),
+        None => "desconocida".to_string(),
+    }
+}
+
 // POST /mensaje: llega un paquete. Se lee el encabezado y se pregunta a la persona si lo acepta;
 // solo si dice que sí se guardan los bloques en disco y se le entrega el archivo al Manejador
 fn mensaje(
@@ -184,10 +441,7 @@ fn mensaje(
     let huella_emisor = serde_json::from_slice::<Encabezado>(&prefijo[4..])
         .ok() // Convierte el Result en Option: Ok(x) -> Some(x), Err -> None
         .map(|e| limpiar_huella(&e.huella_emisor)); // map aplica la función a lo que haya dentro del Some
-    let ip = match peticion.remote_addr() {
-        Some(direccion) => direccion.ip().to_string(),
-        None => "desconocida".to_string(),
-    };
+    let ip = ip_de(&peticion);
 
     // Un canal de un solo uso: la interfaz contesta true o false por `tx`, y aquí se espera en `rx`
     let (tx, rx) = channel::<bool>();
@@ -403,25 +657,31 @@ mod pruebas { // Solo se compila al correr los tests
         }
     }
 
-    // Las pruebas corren en paralelo y las que aceptan un envío crean archivos en la carpeta temporal.
-    // Este candado las pone en fila con la que cuenta esos archivos, para que no se confundan
-    static TEMPORALES: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    // Pide el turno. Si otra prueba falló con el candado tomado, igual se sigue usando (into_inner)
-    fn bloquear_temporales() -> std::sync::MutexGuard<'static, ()> {
-        TEMPORALES.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     // Nombres de los archivos del servidor que hay ahora en la carpeta temporal, ordenados
     fn archivos_temporales() -> Vec<String> {
         let mut nombres: Vec<String> = std::fs::read_dir(std::env::temp_dir())
             .unwrap()
             .filter_map(|e| e.ok()) // filter_map se queda con los Ok y descarta los errores
             .map(|e| e.file_name().to_string_lossy().to_string())
-            .filter(|n| n.starts_with("tsubakidrop-") && n.ends_with(".bin"))
+            .filter(|n| n.starts_with("tsubakidrop-") && n.ends_with(".bin") && !n.starts_with("tsubakidrop-cliente-"))
             .collect();
         nombres.sort();
         nombres
+    }
+
+    // Archivos que aparecieron después de `antes` y SIGUEN ahí tras esperar. Otras pruebas corren a la vez y
+    // crean temporales que desaparecen solos en seguida; una fuga de verdad es la que se queda
+    fn archivos_que_se_quedaron(antes: &[String]) -> Vec<String> {
+        let mut nuevos: Vec<String> = archivos_temporales().into_iter().filter(|n| !antes.contains(n)).collect();
+        for _ in 0..50 {
+            if nuevos.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+            let ahora = archivos_temporales();
+            nuevos.retain(|n| ahora.contains(n)); // retain deja solo los que cumplen: los que todavía existen
+        }
+        nuevos
     }
 
     // Enciende un servidor en un puerto libre (el 0 le pide uno al sistema operativo)
@@ -575,7 +835,6 @@ mod pruebas { // Solo se compila al correr los tests
     #[test]
     // Si la persona acepta, la Solicitud trae la IP, la huella declarada y el tamaño exacto del cuerpo
     fn la_solicitud_trae_ip_huella_y_tamano() {
-        let _candado = bloquear_temporales();
         let (servidor, base, rx) = encender();
         let cuerpo = paquete("AAAA:BBBB", 1000);
         let interfaz = contestar_solicitud(rx, true);
@@ -676,7 +935,6 @@ mod pruebas { // Solo se compila al correr los tests
     // El Manejador recibe el paquete idéntico byte por byte, el acuse llega como JSON con 200
     // y el archivo temporal ya no existe cuando se responde
     fn un_envio_aceptado_llega_igual_al_manejador() {
-        let _candado = bloquear_temporales();
         let falso = Falso::nuevo(true);
         let (servidor, base, rx) = encender_con_manejador(falso.clone(), Duration::from_secs(2));
         let cuerpo = paquete("H", 3000);
@@ -697,7 +955,6 @@ mod pruebas { // Solo se compila al correr los tests
     #[test]
     // Si el acuse trae un fallo, la respuesta es 400 y el cuerpo sigue siendo el acuse
     fn un_acuse_con_fallo_da_400() {
-        let _candado = bloquear_temporales();
         let falso = Falso::nuevo(false);
         let (servidor, base, rx) = encender_con_manejador(falso.clone(), Duration::from_secs(2));
         let interfaz = contestar_solicitud(rx, true);
@@ -717,7 +974,6 @@ mod pruebas { // Solo se compila al correr los tests
     #[test]
     // Un envío que se corta a la mitad da 400, no llega al Manejador y deja un aviso de error
     fn un_envio_cortado_da_400_y_no_llega_al_manejador() {
-        let _candado = bloquear_temporales();
         let falso = Falso::nuevo(true);
         let (servidor, _base, rx) = encender_con_manejador(falso.clone(), Duration::from_secs(2));
         let direccion = servidor.direccion().unwrap();
@@ -747,7 +1003,6 @@ mod pruebas { // Solo se compila al correr los tests
     #[test]
     // El avance llega en aumento, con el total correcto, y el último aviso es "todo recibido"
     fn el_avance_llega_hasta_el_total() {
-        let _candado = bloquear_temporales();
         let (servidor, base, rx) = encender();
         let cuerpo = paquete("H", 3 * TAM_BLOQUE); // 3 MiB y un poco más
         let total = cuerpo.len() as u64;
@@ -791,7 +1046,6 @@ mod pruebas { // Solo se compila al correr los tests
     // Ningún tipo de rechazo deja un archivo en la carpeta temporal: ni el "no" de la persona,
     // ni el tiempo agotado, ni un encabezado inválido, ni un envío demasiado grande
     fn un_envio_rechazado_no_deja_nada_en_disco() {
-        let _candado = bloquear_temporales();
         let antes = archivos_temporales();
 
         // 1. La persona dice que no
@@ -816,7 +1070,7 @@ mod pruebas { // Solo se compila al correr los tests
         assert!(peticion_cruda(&servidor.direccion().unwrap(), &texto).contains(" 413 "));
         servidor.detener();
 
-        assert_eq!(archivos_temporales(), antes);
+        assert_eq!(archivos_que_se_quedaron(&antes), Vec::<String>::new());
     }
 
     // Lee los bytes de un paquete sin tenerlos en memoria: primero el prefijo (largo y encabezado)
@@ -875,7 +1129,6 @@ mod pruebas { // Solo se compila al correr los tests
     #[cfg(unix)]
     fn recibe_2_gb_sin_que_crezca_la_memoria() {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-        let _candado = bloquear_temporales();
         const DOS_GIB: u64 = 2 * 1024 * 1024 * 1024;
 
         let medidor = Arc::new(Medidor { tamano: AtomicU64::new(0), ruta: Default::default() });
@@ -920,6 +1173,250 @@ mod pruebas { // Solo se compila al correr los tests
         // Y el temporal de 2 GB ya no está
         let ruta = medidor.ruta.lock().unwrap().clone().unwrap();
         assert!(!ruta.exists());
+        servidor.detener();
+    }
+
+    // ---- Emparejamiento: inicio y revelar ----
+
+    const NONCE_EMISOR: [u8; 32] = [9; 32];
+
+    // POST con un JSON; devuelve el código HTTP y el cuerpo (Null si vino vacío), sea éxito o error
+    fn post_json(base: &str, ruta: &str, json: serde_json::Value) -> (u16, serde_json::Value) {
+        let respuesta = match ureq::post(&format!("{base}{ruta}")).send_string(&json.to_string()) {
+            Ok(r) => r,
+            Err(ureq::Error::Status(_, r)) => r,
+            Err(e) => panic!("fallo de red: {e}"),
+        };
+        let codigo = respuesta.status();
+        let texto = respuesta.into_string().unwrap();
+        (codigo, serde_json::from_str(&texto).unwrap_or(serde_json::Value::Null))
+    }
+
+    // Hace el paso 1 con un compromiso correcto; devuelve (sesion, nonce del receptor)
+    fn iniciar_emparejamiento(base: &str) -> (String, [u8; 32]) {
+        iniciar_con_llave(base, PEM_OK)
+    }
+
+    // Igual, con la llave de emisor que se indique
+    fn iniciar_con_llave(base: &str, pem: &str) -> (String, [u8; 32]) {
+        let compromiso = hex::encode(emparejamiento::compromiso(&NONCE_EMISOR));
+        let (codigo, r) = post_json(base, "/emparejar/inicio", serde_json::json!({ "pem": pem, "compromiso": compromiso }));
+        assert_eq!(codigo, 200);
+        assert_eq!(r["pem"], "PEM-DE-PRUEBA"); // La llave del receptor, la que da el manejador
+        let nonce = STANDARD.decode(r["nonce"].as_str().unwrap()).unwrap();
+        (r["sesion"].as_str().unwrap().to_string(), nonce.try_into().unwrap())
+    }
+
+    fn revelar_con(base: &str, sesion: &str, nonce: &[u8; 32]) -> u16 {
+        post_json(base, "/emparejar/revelar", serde_json::json!({ "sesion": sesion, "nonce": STANDARD.encode(nonce) })).0
+    }
+
+    #[test]
+    // Camino bueno: tras revelar, la interfaz recibe el código que ambos lados pueden calcular
+    fn inicio_y_revelacion_dan_el_codigo() {
+        let (servidor, base, rx) = encender();
+        let (sesion, nonce_receptor) = iniciar_emparejamiento(&base);
+        assert_eq!(revelar_con(&base, &sesion, &NONCE_EMISOR), 200);
+        match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            AvisoServidor::Emparejando { ip, pem_emisor, codigo } => {
+                assert_eq!(ip, "127.0.0.1");
+                assert_eq!(pem_emisor, PEM_OK);
+                assert_eq!(codigo, emparejamiento::codigo(PEM_OK, "PEM-DE-PRUEBA", &NONCE_EMISOR, &nonce_receptor));
+            }
+            _ => panic!("se esperaba Emparejando"),
+        }
+        servidor.detener();
+    }
+
+    #[test]
+    // Un número que no corresponde al compromiso: 403, no se muestra código y la sesión se destruye
+    fn un_compromiso_que_no_coincide_destruye_la_sesion() {
+        let (servidor, base, rx) = encender();
+        let (sesion, _) = iniciar_emparejamiento(&base);
+        let mut otro = NONCE_EMISOR;
+        otro[0] ^= 1; // Un solo bit distinto
+        assert_eq!(revelar_con(&base, &sesion, &otro), 403);
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), AvisoServidor::Error(_)));
+        // Ni con el número correcto se puede reintentar
+        assert_eq!(revelar_con(&base, &sesion, &NONCE_EMISOR), 404);
+        servidor.detener();
+    }
+
+    #[test]
+    // Solo se puede revelar una vez
+    fn no_se_puede_revelar_dos_veces() {
+        let (servidor, base, _rx) = encender();
+        let (sesion, _) = iniciar_emparejamiento(&base);
+        assert_eq!(revelar_con(&base, &sesion, &NONCE_EMISOR), 200);
+        assert_eq!(revelar_con(&base, &sesion, &NONCE_EMISOR), 409);
+        servidor.detener();
+    }
+
+    #[test]
+    // Una sesión inventada, o la anterior a un inicio nuevo, no existe; el número del receptor cambia cada vez
+    fn un_inicio_nuevo_reemplaza_al_anterior() {
+        let (servidor, base, _rx) = encender();
+        assert_eq!(revelar_con(&base, "no-existe", &NONCE_EMISOR), 404);
+        let (vieja, nonce_a) = iniciar_emparejamiento(&base);
+        let (nueva, nonce_b) = iniciar_emparejamiento(&base);
+        assert_ne!(vieja, nueva);
+        assert_ne!(nonce_a, nonce_b);
+        assert_eq!(revelar_con(&base, &vieja, &NONCE_EMISOR), 404);
+        assert_eq!(revelar_con(&base, &nueva, &NONCE_EMISOR), 200);
+        servidor.detener();
+    }
+
+    #[test]
+    // Datos mal formados dan 400 y uno enorme 413, sin mostrar ningún código
+    fn el_emparejamiento_rechaza_datos_malos() {
+        let (servidor, base, rx) = encender();
+        let bueno = hex::encode([0u8; 32]);
+        for cuerpo in [
+            serde_json::json!({ "pem": "no es pem", "compromiso": bueno }),
+            serde_json::json!({ "pem": PEM_OK, "compromiso": "zz" }),
+            serde_json::json!({ "pem": PEM_OK, "compromiso": "abcd" }),
+            serde_json::json!({ "pem": PEM_OK }),
+        ] {
+            assert_eq!(post_json(&base, "/emparejar/inicio", cuerpo.clone()).0, 400, "inicio: {cuerpo}");
+        }
+        for nonce in ["***", "YWJj", ""] {
+            let cuerpo = serde_json::json!({ "sesion": "x", "nonce": nonce });
+            assert_eq!(post_json(&base, "/emparejar/revelar", cuerpo).0, 400, "nonce: {nonce:?}");
+        }
+        let enorme = serde_json::json!({ "pem": "a".repeat(MAX_REGISTRO), "compromiso": bueno });
+        assert_eq!(post_json(&base, "/emparejar/inicio", enorme).0, 413);
+        assert!(rx.try_iter().all(|aviso| matches!(aviso, AvisoServidor::Error(_))));
+        servidor.detener();
+    }
+
+    #[test]
+    // Una sesión vence a los 5 minutos
+    fn una_sesion_vieja_vence() {
+        let creada = Instant::now();
+        assert!(vigente(creada, creada + Duration::from_secs(299)));
+        assert!(!vigente(creada, creada + Duration::from_secs(300)));
+    }
+
+    #[test]
+    // La decisión de revelar también respeta el vencimiento (sin esperar 5 minutos de verdad)
+    fn no_se_revela_una_sesion_vencida() {
+        let hace_rato = Instant::now().checked_sub(VIDA_SESION);
+        // En un equipo recién encendido el reloj puede no llegar tan atrás; en ese caso no hay qué probar
+        let Some(creada) = hace_rato else { return };
+        let mut guardada = Some(Sesion {
+            id: "s".into(),
+            pem_emisor: PEM_OK.into(),
+            compromiso: emparejamiento::compromiso(&NONCE_EMISOR),
+            nonce_receptor: [1; 32],
+            nonce_emisor: None,
+            creada,
+        });
+        assert_eq!(revelar(&mut guardada, "s", NONCE_EMISOR, "R").unwrap_err().0, 404);
+    }
+
+    // ---- Emparejamiento: confirmar ----
+
+    use crate::cripto::rsa_llaves::{self, Identidad};
+
+    // Un par de llaves de verdad para firmar. Generarlo tarda, así que se hace una vez para todas las pruebas
+    fn identidad() -> &'static Identidad {
+        static IDENTIDAD: std::sync::OnceLock<Identidad> = std::sync::OnceLock::new();
+        IDENTIDAD.get_or_init(|| {
+            let dir = std::env::temp_dir().join(format!("tsubakidrop-emparejar-{}", uuid::Uuid::new_v4()));
+            let nueva = Identidad::cargar_o_generar(&dir).unwrap();
+            let _ = std::fs::remove_dir_all(&dir); // Ya está en memoria, no se deja en disco
+            nueva
+        })
+    }
+
+    // Hace los pasos 1 y 2 con la llave real; devuelve (sesion, firma correcta en base64, código esperado)
+    fn emparejar_hasta_revelar(base: &str) -> (String, String, String) {
+        let pem = rsa_llaves::publica_a_pem(&identidad().publica).unwrap();
+        let (sesion, nonce_receptor) = iniciar_con_llave(base, &pem);
+        assert_eq!(revelar_con(base, &sesion, &NONCE_EMISOR), 200);
+        let texto = emparejamiento::texto_a_firmar(&pem, "PEM-DE-PRUEBA", &NONCE_EMISOR, &nonce_receptor);
+        let firma = STANDARD.encode(rsa_llaves::firmar_pss(&identidad().privada, &texto).unwrap());
+        let codigo = emparejamiento::codigo(&pem, "PEM-DE-PRUEBA", &NONCE_EMISOR, &nonce_receptor);
+        (sesion, firma, codigo)
+    }
+
+    fn confirmar_con(base: &str, sesion: &str, firma: &str) -> u16 {
+        post_json(base, "/emparejar/confirmar", serde_json::json!({ "sesion": sesion, "firma": firma })).0
+    }
+
+    // Hace de persona: espera la petición de confirmación, contesta `decision` y devuelve (llave, código)
+    fn persona_que_responde(
+        rx: std::sync::mpsc::Receiver<AvisoServidor>,
+        decision: bool,
+    ) -> JoinHandle<(String, String)> {
+        thread::spawn(move || loop {
+            // El primer aviso es Emparejando (el código); se sigue hasta el de confirmar
+            if let AvisoServidor::ConfirmarEmparejamiento { pem_emisor, codigo, responder, .. } =
+                rx.recv_timeout(Duration::from_secs(5)).unwrap()
+            {
+                responder.send(decision).unwrap();
+                return (pem_emisor, codigo);
+            }
+        })
+    }
+
+    #[test]
+    // Camino bueno: firma válida y la persona dice que sí; la interfaz recibe la llave a aprobar y el código
+    fn confirmar_con_firma_buena_y_aprobacion() {
+        let (servidor, base, rx) = encender();
+        let (sesion, firma, codigo_esperado) = emparejar_hasta_revelar(&base);
+        let persona = persona_que_responde(rx, true);
+        assert_eq!(confirmar_con(&base, &sesion, &firma), 200);
+        let (pem, codigo) = persona.join().unwrap();
+        assert_eq!(pem, rsa_llaves::publica_a_pem(&identidad().publica).unwrap());
+        assert_eq!(codigo, codigo_esperado);
+        assert_eq!(confirmar_con(&base, &sesion, &firma), 404); // La sesión no se reutiliza
+        servidor.detener();
+    }
+
+    #[test]
+    // Si la persona dice que no, 403
+    fn confirmar_rechazado_por_la_persona() {
+        let (servidor, base, rx) = encender();
+        let (sesion, firma, _) = emparejar_hasta_revelar(&base);
+        let persona = persona_que_responde(rx, false);
+        assert_eq!(confirmar_con(&base, &sesion, &firma), 403);
+        persona.join().unwrap();
+        servidor.detener();
+    }
+
+    #[test]
+    // Si nadie contesta a tiempo, también 403
+    fn confirmar_sin_respuesta_se_rechaza() {
+        let (servidor, base, _rx) = encender_con(Duration::from_millis(300));
+        let (sesion, firma, _) = emparejar_hasta_revelar(&base);
+        assert_eq!(confirmar_con(&base, &sesion, &firma), 403);
+        servidor.detener();
+    }
+
+    #[test]
+    // Una firma sobre otro texto no se le pregunta a nadie: 403 y la sesión se pierde
+    fn una_firma_mala_no_llega_a_la_persona() {
+        let (servidor, base, rx) = encender();
+        let (sesion, buena, _) = emparejar_hasta_revelar(&base);
+        let mala = STANDARD.encode(rsa_llaves::firmar_pss(&identidad().privada, b"otro texto").unwrap());
+        assert_eq!(confirmar_con(&base, &sesion, &mala), 403);
+        assert_eq!(confirmar_con(&base, &sesion, &buena), 404); // No hay segundo intento
+        assert!(rx.try_iter().all(|a| !matches!(a, AvisoServidor::ConfirmarEmparejamiento { .. })));
+        servidor.detener();
+    }
+
+    #[test]
+    // Confirmar antes de revelar da 409; una sesión inventada 404; datos ilegibles 400
+    fn confirmar_fuera_de_orden_o_con_datos_malos() {
+        let (servidor, base, _rx) = encender();
+        let (sesion, _) = iniciar_emparejamiento(&base);
+        assert_eq!(confirmar_con(&base, &sesion, "YWJj"), 409);
+        assert_eq!(revelar_con(&base, &sesion, &NONCE_EMISOR), 200); // El 409 no destruyó la sesión
+        assert_eq!(confirmar_con(&base, "no-existe", "YWJj"), 404);
+        assert_eq!(confirmar_con(&base, &sesion, "***"), 400);
+        // PEM_OK no es una llave de verdad: ninguna firma puede ser válida
+        assert_eq!(confirmar_con(&base, &sesion, "YWJj"), 403);
         servidor.detener();
     }
 }

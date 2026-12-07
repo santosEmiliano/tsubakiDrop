@@ -19,6 +19,33 @@ use zeroize::Zeroizing; // Envoltorio que llena de ceros lo que guarda cuando de
 // Un paquete con fecha más alejada que esto se rechaza
 pub const VENTANA_MINUTOS: i64 = 30;
 
+/// El mayor tamaño posible de los bloques cifrados: el contenido más grande permitido,
+/// más la etiqueta de cada bloque y un bloque de sobra para el nombre del archivo.
+// u64 porque 4 GiB no cabe en un u32. "as u64" convierte el número al tipo u64
+const MAX_BLOQUES: u64 = MAX_CONTENIDO + (MAX_CONTENIDO / TAM_BLOQUE as u64 + 2) * TAM_ETIQUETA as u64 + TAM_BLOQUE as u64;
+
+/// Largo máximo, en bytes, del nombre que viene dentro del mensaje descifrado.
+// Un nombre más largo que esto no es un nombre: es un emisor tramposo intentando llenar la memoria
+const MAX_NOMBRE_BYTES: usize = 4096;
+
+/// Largo máximo, en caracteres, del nombre con el que se guarda un archivo recibido.
+// Windows no acepta rutas muy largas; 120 deja espacio para la carpeta y para " (n)"
+const MAX_NOMBRE: usize = 120;
+
+/// Nombre que se usa cuando del original no queda nada útil.
+const NOMBRE_RESPALDO: &str = "archivo";
+
+/// Caracteres que Windows no acepta en un nombre de archivo.
+// Las diagonales también, pero esas ya se quitaron al separar la ruta
+const PROHIBIDOS: &[char] = &['<', '>', ':', '"', '|', '?', '*'];
+
+/// Nombres que Windows reserva para dispositivos, con o sin extensión.
+// "con.txt" no se puede crear en Windows: abriría la consola en vez de un archivo
+const RESERVADOS: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2",
+    "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
 // Lo que el receptor recuerda entre un envío y otro
 pub struct ContextoReceptor {
     pub identidad: Identidad, // Sus llaves
@@ -34,6 +61,15 @@ pub struct ContextoReceptor {
 pub struct Resultado {
     pub acuse: Acuse, // Respuesta para el emisor
     pub ruta_guardada: Option<PathBuf>, // Dónde quedó el archivo, con None si se rechazó
+}
+
+/// Lo que se sacó del paquete al revisar su formato.
+// Los campos binarios (nonce y password) se decodifican después, en el paso que los usa,
+// para que una alteración se reporte en ese paso y no como un simple error de formato
+struct PaqueteLeido {
+    encabezado: Encabezado, // Los campos del JSON
+    inicio_bloques: u64, // En qué byte del archivo empiezan los bloques cifrados
+    tam_bloques: u64, // Cuántos bytes miden los bloques cifrados juntos
 }
 
 /// `ahora` es el momento en que empezó a llegar el paquete. Nunca hace panic.
@@ -178,6 +214,51 @@ fn validar(
     Ok((ruta, leido.encabezado.nonce))
 }
 
+/// Paso "Formato": lee el encabezado sin confiar en nada de lo que trae.
+// Devuelve Result: Ok con lo leído, o Err(ErrorCanal::Formato) si el paquete viene mal
+fn leer_encabezado(cuerpo: &Path) -> Result<PaqueteLeido, ErrorCanal> {
+    let mut archivo = File::open(cuerpo)?; // El ? regresa el error de archivo si no se pudo abrir
+    let tam_total = archivo.metadata()?.len(); // Cuántos bytes mide todo el paquete
+
+    // Los primeros 4 bytes dicen cuánto mide el JSON. Si ni eso cabe, el paquete está incompleto
+    let mut largo_bytes = [0u8; 4]; // Un arreglo de 4 bytes en cero, donde se van a leer
+    archivo
+        .read_exact(&mut largo_bytes) // read_exact falla si el archivo trae menos de 4 bytes
+        .map_err(|_| formato("el paquete está vacío o no trae el largo del encabezado"))?; // map_err cambia el error por uno nuestro
+    let largo = u32::from_be_bytes(largo_bytes) as u64; // Convierte los 4 bytes big-endian a número
+
+    // Se revisa el largo ANTES de reservar memoria: un largo de 4 GB tumbaría la app si se le creyera
+    if largo == 0 || largo > MAX_ENCABEZADO as u64 {
+        return Err(formato(&format!("el encabezado dice medir {largo} bytes; debe medir de 1 a {MAX_ENCABEZADO}")));
+    }
+    if 4 + largo > tam_total {
+        return Err(formato("el encabezado está cortado")); // Dice medir más de lo que llegó
+    }
+
+    // Ya se sabe que el largo es razonable: se lee el JSON completo
+    let mut json = vec![0u8; largo as usize]; // vec! crea una lista de `largo` bytes en cero
+    archivo.read_exact(&mut json)?;
+    // serde_json convierte el JSON al struct Encabezado. Si falta un campo o el texto no es JSON, da error
+    let encabezado: Encabezado =
+        serde_json::from_slice(&json).map_err(|e| formato(&format!("el encabezado no es un JSON válido: {e}")))?;
+
+    if encabezado.version != VERSION {
+        return Err(formato(&format!("versión {} desconocida; este programa entiende la {VERSION}", encabezado.version)));
+    }
+
+    // Lo que sigue después del JSON son los bloques cifrados
+    let inicio_bloques = 4 + largo;
+    let tam_bloques = tam_total - inicio_bloques; // No puede ser negativo: ya se revisó que 4 + largo <= tam_total
+    if tam_bloques < TAM_ETIQUETA as u64 {
+        return Err(formato("no trae contenido cifrado")); // Hasta un mensaje vacío trae al menos una etiqueta de 16 bytes
+    }
+    if tam_bloques > MAX_BLOQUES {
+        return Err(formato("el contenido cifrado pasa del máximo de 4 GiB"));
+    }
+
+    Ok(PaqueteLeido { encabezado, inicio_bloques, tam_bloques })
+}
+
 /// Paso A: anti-repetición. Rechaza un id o un nonce ya recibidos y una fecha fuera de la ventana.
 fn paso_a_anti_repeticion(encabezado: &Encabezado, vistos: &HashSet<String>, ahora: DateTime<Utc>) -> Result<(), ErrorCanal> {
     let paso = PASOS_RECEPTOR[0]; // "A Anti-repetición"
@@ -227,84 +308,6 @@ fn paso_b_firma(encabezado: &Encabezado, emisores: &HashMap<String, RsaPublicKey
     rsa_llaves::verificar_pss(publica, &encabezado.bytes_para_firmar(), &firma)
         .map_err(|_| falla(paso, "la firma no corresponde: el paquete fue alterado o no lo mandó ese emisor"))?;
     Ok(())
-}
-
-// Ids y nonces van en el mismo conjunto `vistos`. El prefijo evita que un id se confunda con un nonce
-fn clave_id(id: &str) -> String {
-    format!("id:{id}")
-}
-
-fn clave_nonce(nonce: &str) -> String {
-    format!("nonce:{nonce}")
-}
-
-/// Lo que se sacó del paquete al revisar su formato.
-// Los campos binarios (nonce y password) se decodifican después, en el paso que los usa,
-// para que una alteración se reporte en ese paso y no como un simple error de formato
-struct PaqueteLeido {
-    encabezado: Encabezado, // Los campos del JSON
-    inicio_bloques: u64, // En qué byte del archivo empiezan los bloques cifrados
-    tam_bloques: u64, // Cuántos bytes miden los bloques cifrados juntos
-}
-
-/// El mayor tamaño posible de los bloques cifrados: el contenido más grande permitido,
-/// más la etiqueta de cada bloque y un bloque de sobra para el nombre del archivo.
-// u64 porque 4 GiB no cabe en un u32. "as u64" convierte el número al tipo u64
-const MAX_BLOQUES: u64 = MAX_CONTENIDO + (MAX_CONTENIDO / TAM_BLOQUE as u64 + 2) * TAM_ETIQUETA as u64 + TAM_BLOQUE as u64;
-
-/// Paso "Formato": lee el encabezado sin confiar en nada de lo que trae.
-// Devuelve Result: Ok con lo leído, o Err(ErrorCanal::Formato) si el paquete viene mal
-fn leer_encabezado(cuerpo: &Path) -> Result<PaqueteLeido, ErrorCanal> {
-    let mut archivo = File::open(cuerpo)?; // El ? regresa el error de archivo si no se pudo abrir
-    let tam_total = archivo.metadata()?.len(); // Cuántos bytes mide todo el paquete
-
-    // Los primeros 4 bytes dicen cuánto mide el JSON. Si ni eso cabe, el paquete está incompleto
-    let mut largo_bytes = [0u8; 4]; // Un arreglo de 4 bytes en cero, donde se van a leer
-    archivo
-        .read_exact(&mut largo_bytes) // read_exact falla si el archivo trae menos de 4 bytes
-        .map_err(|_| formato("el paquete está vacío o no trae el largo del encabezado"))?; // map_err cambia el error por uno nuestro
-    let largo = u32::from_be_bytes(largo_bytes) as u64; // Convierte los 4 bytes big-endian a número
-
-    // Se revisa el largo ANTES de reservar memoria: un largo de 4 GB tumbaría la app si se le creyera
-    if largo == 0 || largo > MAX_ENCABEZADO as u64 {
-        return Err(formato(&format!("el encabezado dice medir {largo} bytes; debe medir de 1 a {MAX_ENCABEZADO}")));
-    }
-    if 4 + largo > tam_total {
-        return Err(formato("el encabezado está cortado")); // Dice medir más de lo que llegó
-    }
-
-    // Ya se sabe que el largo es razonable: se lee el JSON completo
-    let mut json = vec![0u8; largo as usize]; // vec! crea una lista de `largo` bytes en cero
-    archivo.read_exact(&mut json)?;
-    // serde_json convierte el JSON al struct Encabezado. Si falta un campo o el texto no es JSON, da error
-    let encabezado: Encabezado =
-        serde_json::from_slice(&json).map_err(|e| formato(&format!("el encabezado no es un JSON válido: {e}")))?;
-
-    if encabezado.version != VERSION {
-        return Err(formato(&format!("versión {} desconocida; este programa entiende la {VERSION}", encabezado.version)));
-    }
-
-    // Lo que sigue después del JSON son los bloques cifrados
-    let inicio_bloques = 4 + largo;
-    let tam_bloques = tam_total - inicio_bloques; // No puede ser negativo: ya se revisó que 4 + largo <= tam_total
-    if tam_bloques < TAM_ETIQUETA as u64 {
-        return Err(formato("no trae contenido cifrado")); // Hasta un mensaje vacío trae al menos una etiqueta de 16 bytes
-    }
-    if tam_bloques > MAX_BLOQUES {
-        return Err(formato("el contenido cifrado pasa del máximo de 4 GiB"));
-    }
-
-    Ok(PaqueteLeido { encabezado, inicio_bloques, tam_bloques })
-}
-
-// Atajo para crear un error de formato a partir de un texto
-fn formato(motivo: &str) -> ErrorCanal {
-    ErrorCanal::Formato(motivo.to_string())
-}
-
-// Atajo para el error de una validación: en qué paso falló y por qué
-fn falla(paso: &str, motivo: &str) -> ErrorCanal {
-    ErrorCanal::Validacion { paso: paso.to_string(), motivo: motivo.to_string() }
 }
 
 /// Paso 9: comprueba el Blake2 de la contraseña cifrada.
@@ -369,23 +372,6 @@ fn paso_11_sha512(cuerpo: &Path, leido: &PaqueteLeido, avisar: &mut dyn FnMut(Av
     Ok(prefijo)
 }
 
-/// Lector que entrega los bloques cifrados, leídos del disco por pedazos, y avisa el avance.
-// impl Read + 'a significa "algo que se puede leer y que vive mientras viva el préstamo de avisar"
-fn lector_de_bloques<'a>(
-    cuerpo: &Path,
-    leido: &PaqueteLeido,
-    avisar: &'a mut dyn FnMut(Avance),
-) -> Result<impl Read + 'a, ErrorCanal> {
-    let mut archivo = File::open(cuerpo)?;
-    archivo.seek(SeekFrom::Start(leido.inicio_bloques))?; // Salta el largo y el JSON: se para donde empiezan los bloques
-    let bloques = BufReader::new(archivo).take(leido.tam_bloques); // take deja leer solo esa cantidad de bytes
-    Ok(ConAvance { interno: bloques, hechos: 0, total: leido.tam_bloques, avisado: 0, avisar })
-}
-
-/// Largo máximo, en bytes, del nombre que viene dentro del mensaje descifrado.
-// Un nombre más largo que esto no es un nombre: es un emisor tramposo intentando llenar la memoria
-const MAX_NOMBRE_BYTES: usize = 4096;
-
 /// Paso 12: descifra los bloques con Camellia-GCM y borra el archivo cifrado.
 // Escribe el contenido en `temporal` y regresa el nombre del archivo que venía adentro
 fn paso_12_descifrado(
@@ -419,60 +405,6 @@ fn paso_12_descifrado(
 
     // from_utf8_lossy cambia los bytes que no son texto válido por �, en vez de fallar
     Ok(String::from_utf8_lossy(&nombre).into_owned())
-}
-
-/// Escritor que recibe lp(nombre) seguido del contenido, aparta el nombre y pasa el resto a `salida`.
-struct SeparadorNombre<W: Write> {
-    salida: W, // A dónde va el contenido
-    cabecera: Vec<u8>, // Los 4 bytes del largo y el nombre, mientras van llegando
-    largo_nombre: Option<usize>, // None hasta leer los 4 bytes del largo
-    nombre: Option<Vec<u8>>, // None hasta tener el nombre completo
-}
-
-// SeparadorNombre cumple el trait Write: descifrar le va pasando el texto claro por pedazos
-impl<W: Write> Write for SeparadorNombre<W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let mut resto = buf; // Lo que falta por acomodar de este pedazo
-
-        // Mientras el nombre no esté completo, los bytes van a la cabecera
-        while self.nombre.is_none() && !resto.is_empty() {
-            // Cuántos bytes le faltan a la cabecera: 4 del largo, y luego los del nombre
-            let falta = match self.largo_nombre {
-                None => 4 - self.cabecera.len(),
-                Some(n) => 4 + n - self.cabecera.len(),
-            };
-            let toma = falta.min(resto.len()); // No se toma más de lo que hay en este pedazo
-            self.cabecera.extend_from_slice(&resto[..toma]);
-            resto = &resto[toma..];
-
-            // Con los 4 bytes completos ya se sabe cuánto mide el nombre
-            if self.largo_nombre.is_none() && self.cabecera.len() == 4 {
-                let c = &self.cabecera;
-                let n = u32::from_be_bytes([c[0], c[1], c[2], c[3]]) as usize;
-                if n > MAX_NOMBRE_BYTES {
-                    // io::Error porque es lo que devuelve un Write; paso_12 lo convierte en su propio error
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "el nombre del archivo es demasiado largo"));
-                }
-                self.largo_nombre = Some(n);
-            }
-            // Cuando la cabecera mide 4 + n, el nombre está completo (con n = 0 en un mensaje de texto)
-            if let Some(n) = self.largo_nombre {
-                if self.cabecera.len() == 4 + n {
-                    self.nombre = Some(self.cabecera[4..].to_vec());
-                }
-            }
-        }
-
-        // Lo que sobra ya es contenido
-        if !resto.is_empty() {
-            self.salida.write_all(resto)?;
-        }
-        Ok(buf.len()) // Se avisa que se aceptó todo el pedazo
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.salida.flush() // Se asegura de que el contenido llegó al disco
-    }
 }
 
 /// Paso 13: SHA-384 del contenido descifrado contra el que calculó el emisor antes de cifrar.
@@ -528,49 +460,6 @@ fn id_corto(id: &str) -> String {
     if corto.is_empty() { "sinid".to_string() } else { corto }
 }
 
-/// Envoltorio que cuenta los bytes que pasan por un lector y le avisa a la interfaz.
-// <'a, R>: 'a es cuánto vive el préstamo de avisar, R es el tipo del lector de adentro
-struct ConAvance<'a, R> {
-    interno: R, // El lector de verdad
-    hechos: u64, // Bytes leídos hasta ahora
-    total: u64, // Bytes que se esperan en total
-    avisado: u64, // Hasta dónde se avisó la última vez
-    avisar: &'a mut dyn FnMut(Avance), // A quién avisar
-}
-
-// ConAvance cumple el trait Read: cuando le piden bytes, se los pide al interno y cuenta cuántos fueron
-impl<R: Read> Read for ConAvance<'_, R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.interno.read(buf)?;
-        self.hechos += n as u64;
-        // Se avisa cada 1 MiB y al final, no en cada lectura chica, para no saturar la interfaz
-        let al_final = n == 0 && self.avisado < self.hechos;
-        if self.hechos - self.avisado >= TAM_BLOQUE as u64 || al_final {
-            self.avisado = self.hechos;
-            (self.avisar)(Avance::Bytes { hechos: self.hechos, total: self.total });
-        }
-        Ok(n)
-    }
-}
-
-/// Largo máximo, en caracteres, del nombre con el que se guarda un archivo recibido.
-// Windows no acepta rutas muy largas; 120 deja espacio para la carpeta y para " (n)"
-const MAX_NOMBRE: usize = 120;
-
-/// Nombre que se usa cuando del original no queda nada útil.
-const NOMBRE_RESPALDO: &str = "archivo";
-
-/// Caracteres que Windows no acepta en un nombre de archivo.
-// Las diagonales también, pero esas ya se quitaron al separar la ruta
-const PROHIBIDOS: &[char] = &['<', '>', ':', '"', '|', '?', '*'];
-
-/// Nombres que Windows reserva para dispositivos, con o sin extensión.
-// "con.txt" no se puede crear en Windows: abriría la consola en vez de un archivo
-const RESERVADOS: [&str; 22] = [
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2",
-    "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-];
-
 /// Deja solo un nombre de archivo, sin rutas ni caracteres peligrosos.
 // Evita que un nombre como "../../x" escriba fuera de la carpeta
 pub fn nombre_seguro(nombre: &str) -> String {
@@ -619,6 +508,117 @@ fn recortar(nombre: &str, maximo: usize) -> String {
     let espacio = maximo - extension.len(); // Lo que le queda a la parte de antes de la extensión
     let raiz = &caracteres[..caracteres.len() - extension.len()]; // Todo menos la extensión
     raiz[..espacio.min(raiz.len())].iter().chain(extension.iter()).collect() // Raíz recortada seguida de la extensión
+}
+
+// Atajo para el error de una validación: en qué paso falló y por qué
+fn falla(paso: &str, motivo: &str) -> ErrorCanal {
+    ErrorCanal::Validacion { paso: paso.to_string(), motivo: motivo.to_string() }
+}
+
+// Atajo para crear un error de formato a partir de un texto
+fn formato(motivo: &str) -> ErrorCanal {
+    ErrorCanal::Formato(motivo.to_string())
+}
+
+// Ids y nonces van en el mismo conjunto `vistos`. El prefijo evita que un id se confunda con un nonce
+fn clave_id(id: &str) -> String {
+    format!("id:{id}")
+}
+
+fn clave_nonce(nonce: &str) -> String {
+    format!("nonce:{nonce}")
+}
+
+/// Lector que entrega los bloques cifrados, leídos del disco por pedazos, y avisa el avance.
+// impl Read + 'a significa "algo que se puede leer y que vive mientras viva el préstamo de avisar"
+fn lector_de_bloques<'a>(
+    cuerpo: &Path,
+    leido: &PaqueteLeido,
+    avisar: &'a mut dyn FnMut(Avance),
+) -> Result<impl Read + 'a, ErrorCanal> {
+    let mut archivo = File::open(cuerpo)?;
+    archivo.seek(SeekFrom::Start(leido.inicio_bloques))?; // Salta el largo y el JSON: se para donde empiezan los bloques
+    let bloques = BufReader::new(archivo).take(leido.tam_bloques); // take deja leer solo esa cantidad de bytes
+    Ok(ConAvance { interno: bloques, hechos: 0, total: leido.tam_bloques, avisado: 0, avisar })
+}
+
+/// Envoltorio que cuenta los bytes que pasan por un lector y le avisa a la interfaz.
+// <'a, R>: 'a es cuánto vive el préstamo de avisar, R es el tipo del lector de adentro
+struct ConAvance<'a, R> {
+    interno: R, // El lector de verdad
+    hechos: u64, // Bytes leídos hasta ahora
+    total: u64, // Bytes que se esperan en total
+    avisado: u64, // Hasta dónde se avisó la última vez
+    avisar: &'a mut dyn FnMut(Avance), // A quién avisar
+}
+
+// ConAvance cumple el trait Read: cuando le piden bytes, se los pide al interno y cuenta cuántos fueron
+impl<R: Read> Read for ConAvance<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.interno.read(buf)?;
+        self.hechos += n as u64;
+        // Se avisa cada 1 MiB y al final, no en cada lectura chica, para no saturar la interfaz
+        let al_final = n == 0 && self.avisado < self.hechos;
+        if self.hechos - self.avisado >= TAM_BLOQUE as u64 || al_final {
+            self.avisado = self.hechos;
+            (self.avisar)(Avance::Bytes { hechos: self.hechos, total: self.total });
+        }
+        Ok(n)
+    }
+}
+
+/// Escritor que recibe lp(nombre) seguido del contenido, aparta el nombre y pasa el resto a `salida`.
+struct SeparadorNombre<W: Write> {
+    salida: W, // A dónde va el contenido
+    cabecera: Vec<u8>, // Los 4 bytes del largo y el nombre, mientras van llegando
+    largo_nombre: Option<usize>, // None hasta leer los 4 bytes del largo
+    nombre: Option<Vec<u8>>, // None hasta tener el nombre completo
+}
+
+// SeparadorNombre cumple el trait Write: descifrar le va pasando el texto claro por pedazos
+impl<W: Write> Write for SeparadorNombre<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut resto = buf; // Lo que falta por acomodar de este pedazo
+
+        // Mientras el nombre no esté completo, los bytes van a la cabecera
+        while self.nombre.is_none() && !resto.is_empty() {
+            // Cuántos bytes le faltan a la cabecera: 4 del largo, y luego los del nombre
+            let falta = match self.largo_nombre {
+                None => 4 - self.cabecera.len(),
+                Some(n) => 4 + n - self.cabecera.len(),
+            };
+            let toma = falta.min(resto.len()); // No se toma más de lo que hay en este pedazo
+            self.cabecera.extend_from_slice(&resto[..toma]);
+            resto = &resto[toma..];
+
+            // Con los 4 bytes completos ya se sabe cuánto mide el nombre
+            if self.largo_nombre.is_none() && self.cabecera.len() == 4 {
+                let c = &self.cabecera;
+                let n = u32::from_be_bytes([c[0], c[1], c[2], c[3]]) as usize;
+                if n > MAX_NOMBRE_BYTES {
+                    // io::Error porque es lo que devuelve un Write; paso_12 lo convierte en su propio error
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "el nombre del archivo es demasiado largo"));
+                }
+                self.largo_nombre = Some(n);
+            }
+            // Cuando la cabecera mide 4 + n, el nombre está completo (con n = 0 en un mensaje de texto)
+            if let Some(n) = self.largo_nombre {
+                if self.cabecera.len() == 4 + n {
+                    self.nombre = Some(self.cabecera[4..].to_vec());
+                }
+            }
+        }
+
+        // Lo que sobra ya es contenido
+        if !resto.is_empty() {
+            self.salida.write_all(resto)?;
+        }
+        Ok(buf.len()) // Se avisa que se aceptó todo el pedazo
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.salida.flush() // Se asegura de que el contenido llegó al disco
+    }
 }
 
 #[cfg(test)] // Las pruebas solo se compilan al correr cargo test

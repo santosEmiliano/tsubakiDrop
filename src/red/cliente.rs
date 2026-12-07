@@ -1,12 +1,11 @@
-// Quitar la siguiente línea al implementar el módulo, deshabilita los avisos por parámetros sin usar.
-#![allow(unused_variables)]
-
 //! Cliente HTTP del emisor, con proxy opcional para Burp.
 
 use crate::acuse::Acuse; // La respuesta del receptor
 use crate::error::ErrorCanal; // El tipo de error de error.rs
+use crate::red::servidor::MAX_PAQUETE; // Lo más grande que acepta el receptor en un envío
 use crate::red::PUERTO_SERVIDOR; // El puerto 7878, el que se usa si el destino no trae uno
 use serde::Deserialize; // Para convertir el JSON que llega en un struct
+use std::fs::File; // Un archivo abierto
 use std::io::{self, Read}; // Read: el trait para leer bytes; io: errores de entrada/salida
 use std::net::{Ipv4Addr, SocketAddrV4}; // Una IP versión 4, y una IP junto con su puerto
 use std::path::Path; // Rutas de archivos
@@ -23,6 +22,12 @@ const MAX_RESPUESTA_LLAVE: u64 = 16 * 1024;
 // Lo más grande que acepta el receptor en POST /registro. Se revisa aquí también para dar un error claro
 // en lugar de mandar algo que el servidor va a rechazar con 413
 const MAX_PEM: usize = 16 * 1024;
+
+// Lo más grande que se acepta como acuse: uno normal mide unos pocos KiB (unas diez líneas de bitácora)
+const MAX_ACUSE: u64 = 64 * 1024;
+
+// Cada cuántos bytes enviados se avisa del avance: 1 MiB, como el servidor al recibir
+const PASO_AVANCE: u64 = 1024 * 1024;
 
 // Lo que contesta GET /llave-publica: {"pem": "...", "huella": "..."}
 #[derive(Deserialize)]
@@ -58,6 +63,68 @@ pub fn validar_destino(destino: &str) -> Result<SocketAddrV4, ErrorCanal> {
 fn url(destino: &str, ruta: &str) -> Result<String, ErrorCanal> {
     let direccion = validar_destino(destino)?;
     Ok(format!("http://{direccion}{ruta}"))
+}
+
+// Un paquete vacío o más grande de lo que acepta el receptor no vale la pena mandarlo. Se avisa antes de
+// empezar: si el receptor lo rechaza con el archivo a medias, el emisor vería un error de conexión confuso
+fn comprobar_tamano(tamano: u64) -> Result<(), ErrorCanal> {
+    if tamano == 0 {
+        return Err(ErrorCanal::Formato("el paquete a enviar está vacío".to_string()));
+    }
+    if tamano > MAX_PAQUETE {
+        return Err(ErrorCanal::Formato("el paquete a enviar es más grande de lo que acepta el receptor".to_string()));
+    }
+    Ok(())
+}
+
+// Lo que quiere decir cada código de error del receptor, en palabras de una persona
+fn motivo_del_codigo(codigo: u16) -> String {
+    match codigo {
+        400 => "el receptor no pudo leer el envío (400)".to_string(),
+        403 => "el receptor rechazó el envío (403): la persona dijo que no o no contestó a tiempo".to_string(),
+        413 => "el envío es más grande de lo que acepta el receptor (413)".to_string(),
+        503 => "el receptor no tiene interfaz para atender el envío (503)".to_string(),
+        507 => "el receptor no tiene espacio en disco para el envío (507)".to_string(),
+        otro => format!("el receptor respondió con el código {otro}"),
+    }
+}
+
+// Lee el acuse del cuerpo de la respuesta, con tope de tamaño
+fn leer_acuse(respuesta: ureq::Response) -> Result<Acuse, ErrorCanal> {
+    let mut cuerpo = Vec::new();
+    respuesta
+        .into_reader()
+        .take(MAX_ACUSE + 1)
+        .read_to_end(&mut cuerpo)
+        .map_err(|e| ErrorCanal::Red(format!("se cortó la respuesta del receptor: {e}")))?;
+    if cuerpo.len() as u64 > MAX_ACUSE {
+        return Err(ErrorCanal::Formato("el acuse del receptor es demasiado grande".to_string()));
+    }
+    serde_json::from_slice(&cuerpo).map_err(|_| ErrorCanal::Formato("el receptor no respondió con un acuse".to_string()))
+}
+
+// Un lector que envuelve al archivo y va avisando cuántos bytes se han leído (y por tanto enviado)
+// El 'a es el "tiempo de vida": avisar es un préstamo que debe durar lo que dure este lector
+struct LectorConAvance<'a> {
+    archivo: File,
+    hechos: u64,
+    total: u64,
+    ultimo_aviso: u64,
+    avisar: &'a mut dyn FnMut(u64, u64),
+}
+
+// "LectorConAvance cumple Read": ureq lo usa como si fuera el archivo, y cada lectura pasa por aquí
+impl Read for LectorConAvance<'_> {
+    fn read(&mut self, destino: &mut [u8]) -> io::Result<usize> {
+        let leidos = self.archivo.read(destino)?;
+        self.hechos += leidos as u64;
+        // Se avisa cada MiB y al final, para no inundar a quien escucha con un aviso por cada pedacito
+        if self.hechos - self.ultimo_aviso >= PASO_AVANCE || (leidos > 0 && self.hechos == self.total) {
+            self.ultimo_aviso = self.hechos;
+            (self.avisar)(self.hechos, self.total);
+        }
+        Ok(leidos)
+    }
 }
 
 // Comprueba que el receptor contestó exactamente con el código esperado
@@ -195,8 +262,47 @@ impl Cliente { // Métodos del cliente
     }
 
     // POST /mensaje: manda el paquete leyéndolo del disco y devuelve el acuse
+    // Un acuse con fallo (400) también es Ok: es la respuesta firmada del receptor diciendo qué paso falló.
+    // Los demás rechazos (403, 413, 507...) son Err. Comprobar la firma del acuse le toca a acuse::verificar
     pub fn enviar(&self, destino: &str, cuerpo: &Path) -> Result<Acuse, ErrorCanal> {
-        todo!("issue #10")
+        self.enviar_con_avance(destino, cuerpo, &mut |_, _| {}) // |_, _| {} es un closure que no hace nada
+    }
+
+    /// Igual que `enviar`, pero llama a `avisar(hechos, total)` cada MiB y al terminar, para mostrar el avance.
+    // &mut dyn FnMut(u64, u64): "cualquier función o closure que reciba dos números y pueda cambiar cosas"
+    pub fn enviar_con_avance(
+        &self,
+        destino: &str,
+        cuerpo: &Path,
+        avisar: &mut dyn FnMut(u64, u64),
+    ) -> Result<Acuse, ErrorCanal> {
+        let url = url(destino, "/mensaje")?; // Valida el destino antes de tocar la red o el archivo
+        let archivo = File::open(cuerpo)?; // El ? convierte el error de archivo en ErrorCanal::Io
+        let total = archivo.metadata()?.len(); // Tamaño del paquete, sin leerlo
+        comprobar_tamano(total)?;
+
+        // El Content-Length se pone a mano: así el cuerpo sale tal cual desde el disco, sin cargarlo en memoria
+        // y sin mandarlo "por partes", que el receptor rechazaría
+        let lector = LectorConAvance { archivo, hechos: 0, total, ultimo_aviso: 0, avisar };
+        let resultado = self
+            .agente
+            .post(&url)
+            .set("Content-Type", "application/octet-stream")
+            .set("Content-Length", &total.to_string())
+            .send(lector);
+
+        match resultado {
+            Ok(respuesta) => {
+                exigir_codigo(&respuesta, 200)?; // Lo demás (una redirección, por ejemplo) es error
+                leer_acuse(respuesta)
+            }
+            // Un 400 puede ser un acuse con el paso que falló, o un rechazo del servidor sin acuse (cuerpo vacío)
+            Err(ureq::Error::Status(400, respuesta)) => {
+                leer_acuse(respuesta).map_err(|_| ErrorCanal::Red(motivo_del_codigo(400)))
+            }
+            Err(ureq::Error::Status(codigo, _)) => Err(ErrorCanal::Red(motivo_del_codigo(codigo))),
+            Err(otro) => Err(error_de_red(otro)),
+        }
     }
 }
 
@@ -526,5 +632,321 @@ mod pruebas { // Solo se compila al correr los tests
         let (proxy, hilo) = servidor_falso(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec());
         Cliente::nuevo(Some(&proxy)).unwrap().registrar("10.9.8.7", PEM_OK).unwrap();
         assert_eq!(hilo.join().unwrap().0, "POST http://10.9.8.7:7878/registro HTTP/1.1");
+    }
+
+    // ---- enviar ----
+
+    use crate::evento::Evento;
+
+    // Un archivo temporal que se borra solo al terminar la prueba, como el Temporal del servidor
+    struct ArchivoDePrueba(std::path::PathBuf);
+    impl ArchivoDePrueba {
+        fn con(bytes: &[u8]) -> Self {
+            let ruta = std::env::temp_dir().join(format!("tsubakidrop-cliente-{}.bin", uuid::Uuid::new_v4()));
+            std::fs::write(&ruta, bytes).unwrap();
+            Self(ruta)
+        }
+    }
+    impl Drop for ArchivoDePrueba {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    // Un paquete que el servidor acepta como válido de forma: [u32 largo][encabezado][relleno]
+    // El encabezado es "{}", que no es un encabezado de verdad pero al servidor le basta para preguntar
+    fn paquete_minimo(relleno: usize) -> Vec<u8> {
+        let mut bytes = 2u32.to_be_bytes().to_vec();
+        bytes.extend(b"{}");
+        bytes.extend((0..relleno).map(|i| (i % 251) as u8)); // Relleno que no es todo ceros, para notar si algo se corre
+        bytes
+    }
+
+    // Manejador de mentira que guarda lo que recibe y devuelve un acuse que dice `ok`
+    struct Receptor {
+        ok: bool,
+        visto: std::sync::Mutex<Vec<Vec<u8>>>,
+    }
+    impl Receptor {
+        fn nuevo(ok: bool) -> Arc<Self> {
+            Arc::new(Self { ok, visto: Default::default() })
+        }
+    }
+    impl Manejador for Receptor {
+        fn llave_publica(&self) -> (String, String) {
+            (PEM_OK.into(), "AAAA BBBB".into())
+        }
+        fn procesar(&self, cuerpo: &Path) -> Acuse {
+            self.visto.lock().unwrap().push(std::fs::read(cuerpo).unwrap());
+            Acuse {
+                id: "id-de-prueba".into(),
+                sha512_paquete: "hash".into(),
+                ok: self.ok,
+                paso_fallido: if self.ok { None } else { Some("9 Blake2".into()) },
+                eventos: vec![Evento::ok("A Anti-repetición", "bien")],
+                firma: "firma".into(),
+            }
+        }
+    }
+
+    // Servidor real con el manejador que se le pase, y una "interfaz" que contesta `decision` a la primera Solicitud
+    fn servidor_que_responde(manejador: Arc<dyn Manejador>, decision: bool) -> (Servidor, String) {
+        let (tx, rx) = channel();
+        let servidor = Servidor::iniciar("127.0.0.1:0", manejador, tx, Duration::from_secs(5)).unwrap();
+        let direccion = servidor.direccion().unwrap();
+        thread::spawn(move || {
+            if let Ok(AvisoServidor::Solicitud { responder, .. }) = rx.recv() {
+                let _ = responder.send(decision);
+            }
+        });
+        (servidor, direccion)
+    }
+
+    #[test]
+    // De punta a punta contra el servidor real: el receptor recibe el archivo idéntico y el acuse llega completo
+    fn un_envio_llega_igual_y_devuelve_el_acuse() {
+        let receptor = Receptor::nuevo(true);
+        let (servidor, direccion) = servidor_que_responde(receptor.clone(), true);
+        let bytes = paquete_minimo(300_000);
+        let archivo = ArchivoDePrueba::con(&bytes);
+
+        let acuse = Cliente::nuevo(None).unwrap().enviar(&direccion, &archivo.0).unwrap();
+        assert!(acuse.ok);
+        assert_eq!(acuse.id, "id-de-prueba");
+        assert_eq!(acuse.eventos, vec![Evento::ok("A Anti-repetición", "bien")]);
+        assert_eq!(receptor.visto.lock().unwrap().as_slice(), [bytes]); // Los mismos bytes, una sola vez
+        servidor.detener();
+    }
+
+    #[test]
+    // Un acuse con fallo (400) no es un error del cliente: llega como Ok con ok = false y el paso que falló
+    fn un_acuse_con_fallo_llega_como_resultado() {
+        let (servidor, direccion) = servidor_que_responde(Receptor::nuevo(false), true);
+        let archivo = ArchivoDePrueba::con(&paquete_minimo(1000));
+        let acuse = Cliente::nuevo(None).unwrap().enviar(&direccion, &archivo.0).unwrap();
+        assert!(!acuse.ok);
+        assert_eq!(acuse.paso_fallido.as_deref(), Some("9 Blake2"));
+        servidor.detener();
+    }
+
+    #[test]
+    // Si la persona rechaza, el emisor recibe un error claro con el 403 y no un corte de conexión
+    fn un_envio_rechazado_da_error_claro() {
+        let receptor = Receptor::nuevo(true);
+        let (servidor, direccion) = servidor_que_responde(receptor.clone(), false);
+        let archivo = ArchivoDePrueba::con(&paquete_minimo(50 * 1024 * 1024)); // 50 MiB: el servidor responde sin leerlos
+        let r = Cliente::nuevo(None).unwrap().enviar(&direccion, &archivo.0);
+        match r {
+            Err(ErrorCanal::Red(m)) => assert!(m.contains("403") && m.contains("rechaz"), "mensaje: {m}"),
+            otra => panic!("se esperaba error de red, llegó {otra:?}"),
+        }
+        assert!(receptor.visto.lock().unwrap().is_empty()); // El manejador nunca vio nada
+        servidor.detener();
+    }
+
+    #[test]
+    // Cada código de error del receptor tiene su mensaje; un 400 sin acuse también es error
+    fn los_codigos_de_error_tienen_mensaje() {
+        for (codigo, texto, palabra) in [
+            (400, "Bad Request", "400"),
+            (413, "Payload Too Large", "más grande"),
+            (503, "Service Unavailable", "503"),
+            (507, "Insufficient Storage", "espacio"),
+            (418, "Teapot", "418"),
+        ] {
+            let (direccion, hilo) = servidor_falso(
+                format!("HTTP/1.1 {codigo} {texto}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes(),
+            );
+            let archivo = ArchivoDePrueba::con(&paquete_minimo(100));
+            match Cliente::nuevo(None).unwrap().enviar(&direccion, &archivo.0) {
+                Err(ErrorCanal::Red(m)) => assert!(m.contains(palabra), "código {codigo}, mensaje: {m}"),
+                otra => panic!("con {codigo} se esperaba error de red, llegó {otra:?}"),
+            }
+            hilo.join().unwrap();
+        }
+    }
+
+    #[test]
+    // Un código de éxito que no es 200 (204, 302...) no es un acuse: error de red con el código, no de formato
+    fn un_exito_que_no_es_200_es_error() {
+        for (codigo, texto) in [(204, "No Content"), (302, "Found")] {
+            let (direccion, hilo) = servidor_falso(
+                format!("HTTP/1.1 {codigo} {texto}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes(),
+            );
+            let archivo = ArchivoDePrueba::con(&paquete_minimo(100));
+            match Cliente::nuevo(None).unwrap().enviar(&direccion, &archivo.0) {
+                Err(ErrorCanal::Red(m)) => assert!(m.contains(&codigo.to_string()), "código {codigo}, mensaje: {m}"),
+                otra => panic!("con {codigo} se esperaba error de red, llegó {otra:?}"),
+            }
+            hilo.join().unwrap();
+        }
+    }
+
+    #[test]
+    // Un 200 cuyo cuerpo no es un acuse, o es enorme, se rechaza como formato inválido
+    fn un_acuse_ilegible_o_enorme_se_rechaza() {
+        for cuerpo in ["hola".to_string(), "x".repeat(70 * 1024)] {
+            let (direccion, hilo) = servidor_falso(http_200(&cuerpo));
+            let archivo = ArchivoDePrueba::con(&paquete_minimo(100));
+            let r = Cliente::nuevo(None).unwrap().enviar(&direccion, &archivo.0);
+            assert!(matches!(r, Err(ErrorCanal::Formato(_))), "cuerpo de {} bytes", cuerpo.len());
+            let _ = hilo.join();
+        }
+    }
+
+    #[test]
+    // Un receptor que contesta con un acuse gigante no consigue que se lea completo: el cliente corta en 64 KiB
+    fn un_acuse_gigante_no_se_lee_completo() {
+        let escucha = TcpListener::bind("127.0.0.1:0").unwrap();
+        let direccion = escucha.local_addr().unwrap().to_string();
+        let servidor = thread::spawn(move || {
+            let (mut conexion, _) = escucha.accept().unwrap();
+            let mut lector = BufReader::new(conexion.try_clone().unwrap());
+            let mut largo = 0usize;
+            loop {
+                // Se lee la petición completa (cabeceras y cuerpo) para no cortar la conexión con bytes sin leer
+                let mut linea = String::new();
+                lector.read_line(&mut linea).unwrap();
+                if linea == "\r\n" || linea.is_empty() {
+                    break;
+                }
+                if let Some(valor) = linea.to_ascii_lowercase().strip_prefix("content-length:") {
+                    largo = valor.trim().parse().unwrap();
+                }
+            }
+            lector.read_exact(&mut vec![0u8; largo]).unwrap();
+            let total: usize = 64 * 1024 * 1024;
+            let cabecera = format!("HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n");
+            conexion.write_all(cabecera.as_bytes()).unwrap();
+            let bloque = vec![b'a'; 1024 * 1024];
+            (0..64).any(|_| conexion.write_all(&bloque).is_err()) // true si el cliente cortó antes del final
+        });
+        let archivo = ArchivoDePrueba::con(&paquete_minimo(100));
+        let r = Cliente::nuevo(None).unwrap().enviar(&direccion, &archivo.0);
+        assert!(matches!(r, Err(ErrorCanal::Formato(_))));
+        assert!(servidor.join().unwrap(), "el cliente leyó los 64 MiB completos");
+    }
+
+    #[test]
+    // El tamaño del paquete se revisa antes de mandar: vacío o más grande que el máximo es error
+    fn el_tamano_se_comprueba_antes_de_enviar() {
+        assert!(comprobar_tamano(1).is_ok());
+        assert!(comprobar_tamano(MAX_PAQUETE).is_ok());
+        assert!(matches!(comprobar_tamano(0), Err(ErrorCanal::Formato(_))));
+        assert!(matches!(comprobar_tamano(MAX_PAQUETE + 1), Err(ErrorCanal::Formato(_))));
+        // Y un archivo vacío de verdad no llega a la red
+        let vacio = ArchivoDePrueba::con(&[]);
+        let r = Cliente::nuevo(None).unwrap().enviar("127.0.0.1:1", &vacio.0);
+        assert!(matches!(r, Err(ErrorCanal::Formato(_))));
+    }
+
+    #[test]
+    // Un archivo que no existe o un destino inválido dan error sin tocar la red
+    fn enviar_con_archivo_o_destino_malo_no_toca_la_red() {
+        let cliente = Cliente::nuevo(None).unwrap();
+        let r = cliente.enviar("127.0.0.1:1", Path::new("/no/existe/paquete.bin"));
+        assert!(matches!(r, Err(ErrorCanal::Io(_))));
+        let archivo = ArchivoDePrueba::con(&paquete_minimo(10));
+        let r = cliente.enviar("equipo.local", &archivo.0);
+        assert!(matches!(r, Err(ErrorCanal::Formato(_))));
+    }
+
+    #[test]
+    // Con proxy, el POST llega al proxy en forma absoluta con el archivo entero como cuerpo
+    fn enviar_pasa_por_el_proxy() {
+        let acuse = serde_json::json!({
+            "id": "i", "sha512_paquete": "h", "ok": true, "paso_fallido": null, "eventos": [], "firma": "f"
+        })
+        .to_string();
+        let (proxy, hilo) = servidor_falso(http_200(&acuse));
+        let archivo = ArchivoDePrueba::con(b"0123456789");
+        let r = Cliente::nuevo(Some(&proxy)).unwrap().enviar("10.9.8.7", &archivo.0).unwrap();
+        assert!(r.ok);
+        let (linea, cuerpo) = hilo.join().unwrap();
+        assert_eq!(linea, "POST http://10.9.8.7:7878/mensaje HTTP/1.1");
+        assert_eq!(cuerpo, "0123456789");
+    }
+
+    #[test]
+    // El avance sube siempre, cada ~1 MiB, y el último aviso es el total
+    fn el_avance_llega_hasta_el_total() {
+        let (servidor, direccion) = servidor_que_responde(Receptor::nuevo(true), true);
+        let bytes = paquete_minimo(3 * 1024 * 1024 + 123);
+        let archivo = ArchivoDePrueba::con(&bytes);
+        let mut avances: Vec<(u64, u64)> = vec![];
+        Cliente::nuevo(None)
+            .unwrap()
+            .enviar_con_avance(&direccion, &archivo.0, &mut |hechos, total| avances.push((hechos, total)))
+            .unwrap();
+        let total = bytes.len() as u64;
+        assert!(avances.iter().all(|&(_, t)| t == total));
+        assert_eq!(avances.last().unwrap().0, total);
+        assert!(avances.len() >= 3, "avisos: {avances:?}");
+        assert!(avances.windows(2).all(|par| par[0].0 < par[1].0));
+        servidor.detener();
+    }
+
+    // Manejador que solo mide el archivo (leerlo entero arruinaría la medición de memoria)
+    struct Medidor(std::sync::atomic::AtomicU64);
+    impl Manejador for Medidor {
+        fn llave_publica(&self) -> (String, String) {
+            (String::new(), String::new())
+        }
+        fn procesar(&self, cuerpo: &Path) -> Acuse {
+            self.0.store(std::fs::metadata(cuerpo).unwrap().len(), std::sync::atomic::Ordering::SeqCst);
+            Acuse { id: "i".into(), sha512_paquete: "h".into(), ok: true, paso_fallido: None, eventos: vec![], firma: "f".into() }
+        }
+    }
+
+    #[test]
+    #[ignore] // Tarda y usa 4 GB de disco. A mano: cargo test --release --lib envia_2_gb -- --ignored --nocapture
+    #[cfg(unix)]
+    fn envia_2_gb_sin_que_crezca_la_memoria() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        const DOS_GIB: usize = 2 * 1024 * 1024 * 1024;
+
+        // El archivo de 2 GiB se escribe por bloques, sin tenerlo en memoria
+        let ruta = std::env::temp_dir().join(format!("tsubakidrop-cliente-{}.bin", uuid::Uuid::new_v4()));
+        let archivo = ArchivoDePrueba(ruta.clone());
+        {
+            let mut f = std::io::BufWriter::new(File::create(&ruta).unwrap());
+            f.write_all(&paquete_minimo(0)).unwrap();
+            let bloque = vec![7u8; 1024 * 1024];
+            for _ in 0..(DOS_GIB / bloque.len()) {
+                f.write_all(&bloque).unwrap();
+            }
+        }
+        let total = std::fs::metadata(&ruta).unwrap().len();
+
+        let medidor = Arc::new(Medidor(AtomicU64::new(0)));
+        let (servidor, direccion) = servidor_que_responde(medidor.clone(), true);
+
+        let memoria = || -> u64 {
+            let salida = std::process::Command::new("ps").args(["-o", "rss=", "-p", &std::process::id().to_string()]).output().unwrap();
+            String::from_utf8_lossy(&salida.stdout).trim().parse().unwrap()
+        };
+        let base = memoria();
+        let terminar = Arc::new(AtomicBool::new(false));
+        let maximo = Arc::new(AtomicU64::new(base));
+        let vigilante = {
+            let (terminar, maximo) = (terminar.clone(), maximo.clone());
+            thread::spawn(move || {
+                while !terminar.load(Ordering::SeqCst) {
+                    maximo.fetch_max(memoria(), Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(50));
+                }
+            })
+        };
+
+        let acuse = Cliente::nuevo(None).unwrap().enviar(&direccion, &archivo.0).unwrap();
+        terminar.store(true, Ordering::SeqCst);
+        vigilante.join().unwrap();
+
+        let crecimiento_mb = (maximo.load(Ordering::SeqCst) - base) / 1024;
+        println!("Enviados {total} bytes; la memoria subió como máximo {crecimiento_mb} MB");
+        assert!(acuse.ok);
+        assert_eq!(medidor.0.load(Ordering::SeqCst), total);
+        assert!(crecimiento_mb < 150, "la memoria subió {crecimiento_mb} MB");
+        servidor.detener();
     }
 }

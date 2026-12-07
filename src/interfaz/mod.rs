@@ -6,6 +6,7 @@
 //! Así la ventana nunca se congela aunque se esté cifrando un archivo de 2 GB.
 
 pub mod piezas; // Encabezado, tarjetas y rótulos compartidos
+pub mod receptor; // Hilo del receptor: procesa los envíos lejos de la ventana
 pub mod tema; // Colores y fuentes
 
 use eframe::egui::{self, Frame, Margin, RichText, Sense};

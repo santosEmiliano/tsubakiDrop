@@ -5,6 +5,7 @@
 //! entrega cada paquete al hilo con una orden, y la demostración, que arma un paquete real con
 //! el emisor de la librería y lo altera como lo haría un atacante.
 
+use super::confianza::{self, Confiable}; // La lista de emisores aprobados que se guarda en disco
 use base64::{engine::general_purpose::STANDARD, Engine}; // Base64 estándar, como el resto del proyecto
 use chrono::Utc; // La hora en que empieza a llegar un envío
 use eframe::egui; // Para pedirle a la ventana que se vuelva a dibujar
@@ -85,6 +86,7 @@ pub enum Orden {
     Apagar, // Apaga el servidor y deja de anunciarse
     Red(AvisoServidor), // Algo que contó el servidor (lo trae el hilo puente)
     Procesar { ruta: PathBuf, acuse: Sender<Acuse> }, // El servidor entrega un paquete y espera el acuse
+    Quitar { huella: String }, // Quitar a un emisor de la lista de confianza (desde Llaves)
 }
 
 /// Lo que el hilo del receptor le cuenta a la ventana.
@@ -99,6 +101,7 @@ pub enum Aviso {
     Codigo { ip: String, huella: String, codigo: String }, // Un emisor se empareja: Este es el código a dictarle
     ConfirmarCodigo { ip: String, huella: String, codigo: String }, // Ya lo tecleó: La persona confirma o rechaza
     Emparejado { huella: String }, // Su llave quedó aprobada
+    Confianza(Vec<Confiable>), // La lista de emisores aprobados cambió (o se acaba de cargar)
 }
 
 /// El lado de la ventana: Por aquí manda órdenes y recoge avisos.
@@ -156,7 +159,8 @@ struct Hilo {
     servidor: Option<(Servidor, Arc<AtomicBool>)>, // El servidor encendido y la bandera que detiene el anuncio
     respuesta: Option<Sender<bool>>, // Por aquí se contesta el «¿Aceptar envío?» de un envío por la red
     rechazado: bool, // La persona rechazó un envío por la red: El error que avisa el servidor ya se sabe
-    emparejamiento: Option<(String, RsaPublicKey, Sender<bool>)>, // Huella, llave y por dónde contestar al servidor
+    emparejamiento: Option<(String, String, RsaPublicKey, Sender<bool>)>, // IP, huella, llave y por dónde contestar al servidor
+    confianza: Vec<Confiable>, // Los emisores aprobados, en el orden en que se aprobaron
 }
 
 // El cuerpo del hilo: Atiende órdenes hasta que se cierre la ventana.
@@ -171,9 +175,16 @@ fn trabajar(
     avisos: Sender<Aviso>,
     ventana: egui::Context,
 ) {
+    // La lista de confianza guardada: Cada llave vuelve a quedar aprobada en el contexto
+    let (lista, error) = match confianza::cargar(&dir_datos.join(confianza::ARCHIVO)) {
+        Ok(lista) => (lista, None),
+        Err(e) => (Vec::new(), Some(e)), // Dañada: Se empieza vacía y se avisa (no se sobrescribe hasta aprobar a alguien)
+    };
+    // filter_map: Por cada entrada da Some((huella, llave)) o None, y se queda solo con los Some
+    let emisores: HashMap<String, RsaPublicKey> = lista.iter().filter_map(|c| Some((c.huella.clone(), c.publica()?))).collect();
     let ctx = ContextoReceptor {
         identidad,
-        emisores: HashMap::new(),
+        emisores,
         vistos: HashSet::new(),
         modo_defensa: true, // Encendido por defecto: Es lo seguro fuera de la demostración
         dir_recibidos,
@@ -192,8 +203,13 @@ fn trabajar(
         respuesta: None,
         rechazado: false,
         emparejamiento: None,
+        confianza: lista,
     };
     hilo.avisar(Aviso::Listo);
+    if let Some(e) = error {
+        hilo.avisar(Aviso::Error(e));
+    }
+    hilo.avisar(Aviso::Confianza(hilo.confianza.clone())); // Para que Llaves la muestre desde el inicio
 
     // for sobre un Receiver espera cada orden, termina cuando la ventana se cierra y suelta su Sender
     for orden in ordenes {
@@ -222,6 +238,7 @@ impl Hilo {
             Orden::Procesar { ruta, acuse } => {
                 let _ = acuse.send(self.procesar(&ruta)); // El servidor espera esta respuesta para contestarle al emisor
             }
+            Orden::Quitar { huella } => self.quitar_confianza(&huella),
         }
     }
 
@@ -309,7 +326,7 @@ impl Hilo {
             // Si la llave no se puede leer, `responder` se suelta sin contestar y el servidor rechaza
             AvisoServidor::ConfirmarEmparejamiento { ip, pem_emisor, codigo, responder } => match leer_llave(&pem_emisor) {
                 Ok((huella, publica)) => {
-                    self.emparejamiento = Some((huella.clone(), publica, responder));
+                    self.emparejamiento = Some((ip.clone(), huella.clone(), publica, responder));
                     self.avisar(Aviso::ConfirmarCodigo { ip, huella, codigo });
                 }
                 Err(e) => self.avisar(Aviso::Error(e)),
@@ -328,7 +345,7 @@ impl Hilo {
     // La persona dijo si el código coincide. La llave se aprueba solo si el servidor todavía estaba esperando:
     // send falla cuando ya se le acabó el tiempo, y entonces el emisor cree que no se emparejó
     fn resolver_emparejamiento(&mut self, aprobar: bool) {
-        let Some((huella, publica, responder)) = self.emparejamiento.take() else {
+        let Some((ip, huella, publica, responder)) = self.emparejamiento.take() else {
             return self.avisar(Aviso::Error("el emparejamiento venció, hay que empezar de nuevo".to_string()));
         };
         if !aprobar {
@@ -339,8 +356,35 @@ impl Hilo {
         if responder.send(true).is_err() {
             return self.avisar(Aviso::Error("el emparejamiento venció, hay que empezar de nuevo".to_string()));
         }
-        self.ctx.emisores.insert(huella.clone(), publica); // Igual que al aprobar un registro
+        self.aprobar(huella.clone(), publica, format!("Emparejado desde {ip}")); // Igual que al aprobar un registro
         self.avisar(Aviso::Emparejado { huella });
+    }
+
+    // Aprueba a un emisor: Entra al contexto (lo usa el paso B) y a la lista guardada en disco
+    fn aprobar(&mut self, huella: String, publica: RsaPublicKey, origen: String) {
+        // Sin PEM no se puede guardar, pero sí queda aprobado mientras la app siga abierta
+        if let Ok(pem) = rsa_llaves::publica_a_pem(&publica) {
+            let nuevo = Confiable { huella: huella.clone(), pem, origen, aprobado: confianza::ahora_legible() };
+            confianza::agregar(&mut self.confianza, nuevo);
+        }
+        self.ctx.emisores.insert(huella, publica);
+        self.guardar_confianza();
+    }
+
+    // Quita a un emisor: Deja de estar aprobado desde este momento
+    fn quitar_confianza(&mut self, huella: &str) {
+        self.ctx.emisores.remove(huella);
+        if confianza::quitar(&mut self.confianza, huella) {
+            self.guardar_confianza();
+        }
+    }
+
+    // Escribe la lista en disco y le avisa a la ventana cómo quedó
+    fn guardar_confianza(&mut self) {
+        if let Err(e) = confianza::guardar(&self.dir_datos.join(confianza::ARCHIVO), &self.confianza) {
+            self.avisar(Aviso::Error(format!("no se pudo guardar la lista de confianza: {e}")));
+        }
+        self.avisar(Aviso::Confianza(self.confianza.clone()));
     }
 
     // La demo: Si el emisor no está aprobado, primero pide registrarse, si no, arma el envío
@@ -364,7 +408,9 @@ impl Hilo {
     fn resolver_registro(&mut self, aprobar: bool) {
         if let Some((huella, publica)) = self.registro.take() {
             if aprobar {
-                self.ctx.emisores.insert(huella, publica);
+                // Si hay una demo esperando, el registro era del emisor de la demostración
+                let origen = if self.escenario_en_espera.is_some() { "Emisor de la demostración" } else { "Registro aprobado" };
+                self.aprobar(huella, publica, origen.to_string());
             }
         }
         if let Some(escenario) = self.escenario_en_espera.take() {

@@ -8,6 +8,7 @@ use super::bitacora::Linea; // Una fila de la bitácora
 use super::camelia::{self, Camelia, Petalo}; // La flor y sus estados
 use super::enviar::tamano_legible; // "18.4 MB", la misma función que usa Enviar
 use super::identidad::EstadoIdentidad; // Las llaves que carga la pantalla Llaves
+use super::confianza::Confiable; // Un emisor aprobado
 use super::receptor::{self, Aviso, Escenario, Orden, Receptor}; // El hilo del receptor
 use super::{piezas, tema}; // Piezas compartidas y colores
 use eframe::egui::{self, vec2, Color32, CornerRadius, Frame, Margin, RichText, Sense, Stroke};
@@ -89,6 +90,7 @@ pub struct PantallaRecibir {
     servidor: Option<String>, // Dónde escucha el servidor, None si está apagado
     equipo: String, // Nombre con el que este equipo se anuncia en la red
     pub bitacora: Vec<Linea>, // Cada paso de cada envío, la lee la pantalla Bitácora
+    pub confianza: Vec<Confiable>, // Emisores aprobados, los muestra la pantalla Llaves
 }
 
 // Default a mano: Camelia no tiene Default, se crea con nueva()
@@ -110,6 +112,7 @@ impl Default for PantallaRecibir {
             servidor: None,
             equipo: String::new(),
             bitacora: Vec::new(),
+            confianza: Vec::new(), // Llega del hilo en cuanto arranca
         }
     }
 }
@@ -165,6 +168,7 @@ impl PantallaRecibir {
     fn aplicar(&mut self, aviso: Aviso, ahora: f64) {
         match aviso {
             Aviso::Listo => {}
+            Aviso::Confianza(lista) => self.confianza = lista,
             Aviso::Servidor(direccion) => {
                 // Solo si cambió de encendido a apagado (o al revés) arrancan las animaciones
                 if direccion.is_some() != self.servidor.is_some() {
@@ -290,6 +294,12 @@ impl PantallaRecibir {
         if let Some(r) = &self.receptor {
             r.ordenar(orden);
         }
+    }
+
+    /// Quita a un emisor de la lista de confianza (lo pide la pantalla Llaves).
+    /// La lista que se ve se actualiza cuando el hilo avisa cómo quedó.
+    pub fn quitar_confianza(&self, huella: String) {
+        self.ordenar(Orden::Quitar { huella });
     }
 
     // Aplica lo que pidió la persona en este cuadro

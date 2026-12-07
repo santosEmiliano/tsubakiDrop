@@ -8,6 +8,7 @@
 pub mod bitacora; // Pantalla Bitácora
 pub mod camelia; // La flor de la pantalla Recibir y el escudo del modo defensa
 pub mod cercanos; // Equipos que se anuncian en la red
+pub mod confianza; // Emisores aprobados, guardados en disco
 pub mod emparejar; // Emparejamiento del emisor: habla con el receptor en otro hilo
 pub mod enviar; // Pantalla Enviar
 pub mod envio; // Envío en curso: cifra en otro hilo
@@ -178,7 +179,12 @@ impl eframe::App for App {
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.seccion {
                     Seccion::Enviar => enviar::mostrar(ui, &mut self.enviar, &self.cercanos, &self.identidad.estado),
                     Seccion::Recibir => recibir::mostrar(ui, &mut self.recibir, &self.equipo, &self.identidad.estado),
-                    Seccion::Llaves => llaves::mostrar(ui, &self.identidad.estado, &mut self.llaves),
+                    Seccion::Llaves => {
+                        let confianza = &self.recibir.confianza; // La lista que lleva el hilo del receptor
+                        if let Some(huella) = llaves::mostrar(ui, &self.identidad.estado, &mut self.llaves, confianza, &self.cercanos.lista) {
+                            self.recibir.quitar_confianza(huella); // Quitarlo de verdad le toca al hilo
+                        }
+                    }
                     Seccion::Bitacora => bitacora::mostrar(ui, &mut self.bitacora, &self.recibir.bitacora),
                 });
             });

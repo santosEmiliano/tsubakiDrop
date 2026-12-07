@@ -344,7 +344,8 @@ fn alterar_el_nonce_falla_en_el_11() {
 #[test]
 // Mientras calcula el SHA-512, el paso 11 le avisa a la interfaz cuántos bytes lleva
 fn el_paso_11_avisa_el_avance() {
-    let archivo = std::env::temp_dir().join(format!("tsubakidrop-grande-{}.bin", uuid::Uuid::new_v4()));
+    // No empieza con "tsubakidrop-": Las pruebas del servidor cuentan esos archivos y este las confundía
+    let archivo = std::env::temp_dir().join(format!("receptor-grande-{}.bin", uuid::Uuid::new_v4()));
     std::fs::write(&archivo, vec![42u8; 3 * TAM_BLOQUE + 10]).unwrap(); // Poco más de 3 MiB
     let ruta = paquete_real(&Contenido::Archivo(archivo.clone()), &llaves().1.publica);
     let leido = leer_encabezado(&ruta).unwrap();

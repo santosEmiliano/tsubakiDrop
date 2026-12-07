@@ -59,3 +59,14 @@ fn sin_modo_defensa_pasan_cinco_validaciones() {
     p.aplicar(Aviso::Terminado { acuse: acuse(true, None), ruta: None }, 2.0);
     assert!(matches!(p.estado, Estado::Listo { pasos: 5, .. }));
 }
+
+#[test]
+// El servidor y el modo defensa son independientes: Apagar el servidor no cambia el modo ni el escudo
+fn apagar_el_servidor_no_cambia_el_modo_defensa() {
+    let mut p = PantallaRecibir::default();
+    p.aplicar(Aviso::Servidor(Some("0.0.0.0:7878".into())), 0.0);
+    p.aplicar(Aviso::Servidor(None), 1.0);
+    assert!(p.servidor.is_none());
+    assert!(p.defensa, "el modo defensa debe seguir encendido");
+    assert_eq!(p.camelia.estado(0), Some(Petalo::Lleno)); // A sigue lleno: el escudo no se abrió
+}

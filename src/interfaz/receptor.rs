@@ -11,7 +11,7 @@ use eframe::egui; // Para pedirle a la ventana que se vuelva a dibujar
 use rsa::RsaPublicKey; // La llave pública del emisor que pide registrarse
 use std::collections::{HashMap, HashSet}; // Emisores aprobados y lo ya visto
 use std::fs; // Crear, leer y borrar archivos
-use std::net::SocketAddr; // A dónde se manda el anuncio
+use std::net::{SocketAddr, TcpStream}; // A dónde se manda el anuncio, y la conexión que despierta al servidor al apagarlo
 use std::path::{Path, PathBuf}; // Rutas de archivos
 use std::sync::atomic::{AtomicBool, Ordering}; // Bandera para detener el anuncio desde otro hilo
 use std::sync::mpsc::{self, Receiver, Sender}; // Canales para hablar entre hilos
@@ -265,7 +265,14 @@ impl Hilo {
     fn apagar(&mut self) {
         if let Some((servidor, parar)) = self.servidor.take() {
             parar.store(true, Ordering::Relaxed); // El hilo del anuncio lo ve en su siguiente vuelta y termina
+            let puerto = servidor.direccion().and_then(|d| d.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()));
             servidor.detener();
+            // Al apagar, tiny_http se conecta a sí mismo para despertar a su hilo que espera conexiones,
+            // pero en Windows no se puede conectar a 0.0.0.0 y el puerto se queda ocupado. Lo despertamos
+            // nosotros por 127.0.0.1: ve que debe cerrar y suelta el puerto
+            if let Some(puerto) = puerto {
+                let _ = TcpStream::connect(("127.0.0.1", puerto));
+            }
         }
         self.avisar(Aviso::Servidor(None));
     }

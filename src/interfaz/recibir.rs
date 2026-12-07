@@ -161,7 +161,13 @@ impl PantallaRecibir {
     fn aplicar(&mut self, aviso: Aviso, ahora: f64) {
         match aviso {
             Aviso::Listo => {}
-            Aviso::Servidor(direccion) => self.servidor = direccion,
+            Aviso::Servidor(direccion) => {
+                // Solo si cambió de encendido a apagado (o al revés) arrancan las animaciones
+                if direccion.is_some() != self.servidor.is_some() {
+                    self.camelia.senal(direccion.is_some(), ahora);
+                }
+                self.servidor = direccion;
+            }
             // Por la red puede llegar algo mientras se ve el final del envío anterior: Primero se levanta la flor
             Aviso::RegistroPendiente { huella } => {
                 self.reposo(ahora);
@@ -318,8 +324,6 @@ pub fn mostrar(ui: &mut egui::Ui, pantalla: &mut PantallaRecibir, equipo: &str, 
             if pantalla.camelia.dibujar(ui, lado) {
                 ui.ctx().request_repaint(); // Algo se mueve: Hace falta el siguiente cuadro
             }
-            let (texto, color) = if pantalla.defensa { ("Escudo cerrado", tema::ROSA) } else { ("Escudo abierto", tema::TEXTO_SUAVE) };
-            ui.label(RichText::new(texto).size(13.0).color(color));
         });
         let ui = &mut col[1];
         ui.add_space(30.0);
@@ -333,10 +337,26 @@ pub fn mostrar(ui: &mut egui::Ui, pantalla: &mut PantallaRecibir, equipo: &str, 
 // El panel de la derecha. Regresa lo que haya pedido la persona
 fn panel(ui: &mut egui::Ui, p: &PantallaRecibir, equipo: &str, identidad: &EstadoIdentidad) -> Option<Accion> {
     let mut accion = None;
+    // Arriba del título: Un punto dorado (encendido) o gris (apagado) y dónde escucha el servidor.
+    // Quieto a propósito: La animación del servidor la cuenta la flor
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+        let color = if p.servidor.is_some() { tema::DORADO } else { tema::TEXTO_SUAVE };
+        ui.painter().circle_filled(rect.center(), 4.0, color);
+        let texto = match &p.servidor {
+            // rsplit(':') corta desde la derecha: Lo primero que sale es el puerto
+            Some(d) => format!("En la red, puerto {}", d.rsplit(':').next().unwrap_or("")),
+            None => "Servidor apagado".to_string(),
+        };
+        ui.label(RichText::new(texto).size(13.0).color(tema::TEXTO_MEDIO));
+    });
     let (titulo, descripcion) = textos(&p.estado, equipo, p.servidor.is_some());
     piezas::encabezado(ui, &titulo, &descripcion);
     if let Some(e) = &p.error {
-        ui.label(RichText::new(format!("Algo falló: {e}")).color(tema::ROSA));
+        // Los mensajes llegan en minúscula (del hilo, del servidor o de Windows): Se pone mayúscula a la primera letra
+        let mut letras = e.chars();
+        let mensaje: String = letras.next().map(|c| c.to_uppercase().chain(letras).collect()).unwrap_or_default();
+        ui.label(RichText::new(format!("Algo falló: {mensaje}")).color(tema::ROSA));
     }
 
     // Sin llaves todavía no hay receptor
@@ -427,7 +447,7 @@ fn panel(ui: &mut egui::Ui, p: &PantallaRecibir, equipo: &str, identidad: &Estad
             let texto = if p.defensa {
                 "Revisa repetición y firma antes de los pasos de la rúbrica."
             } else {
-                "Apagado: la revisión empieza en el paso 9."
+                "Apagado: La revisión empieza en el paso 9."
             };
             ui.label(RichText::new(texto).size(12.5).color(tema::TEXTO_MEDIO));
         });
@@ -487,7 +507,7 @@ fn textos(estado: &Estado, equipo: &str, encendido: bool) -> (String, String) {
         ),
         Estado::Fallo { clave, .. } => (
             "Mensaje descartado y borrado".into(),
-            format!("Pétalo {clave} marchito: la flor cayó entera y el mensaje se borró."),
+            format!("Pétalo {clave} marchito: La flor cayó entera y el mensaje se borró."),
         ),
     }
 }
@@ -503,7 +523,7 @@ fn huella_sin_verificar(ui: &mut egui::Ui, huella: &str) {
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(14, 12))
         .show(ui, |ui| {
-            let texto = "Sin verificar: estos datos los declara el emisor y se comprueban al validar el paquete.";
+            let texto = "Sin verificar: Estos datos los declara el emisor y se comprueban al validar el paquete.";
             ui.add(egui::Label::new(RichText::new(texto).size(13.0).color(tema::DORADO_CLARO)).wrap());
         });
     ui.add_space(6.0);
@@ -617,7 +637,7 @@ fn panel_demo(ui: &mut egui::Ui, elegido: Escenario) -> Option<Accion> {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             // CollapsingHeader se abre y se cierra con la flechita, egui recuerda si está abierto
-            egui::CollapsingHeader::new(tema::fuerte("Solo para la demo: qué altera el atacante", 14.0).color(tema::TEXTO))
+            egui::CollapsingHeader::new(tema::fuerte("Solo para la demo: Qué altera el atacante", 14.0).color(tema::TEXTO))
                 .default_open(true)
                 .show(ui, |ui| {
                     // horizontal_wrapped baja los chips de renglón si no caben

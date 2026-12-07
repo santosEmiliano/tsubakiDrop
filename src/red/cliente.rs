@@ -20,6 +20,10 @@ const TIEMPO_INACTIVIDAD: Duration = Duration::from_secs(90);
 // Lo más grande que se acepta como respuesta de /llave-publica: una llave RSA de 3072 bits en PEM mide ~0.7 KiB
 const MAX_RESPUESTA_LLAVE: u64 = 16 * 1024;
 
+// Lo más grande que acepta el receptor en POST /registro. Se revisa aquí también para dar un error claro
+// en lugar de mandar algo que el servidor va a rechazar con 413
+const MAX_PEM: usize = 16 * 1024;
+
 // Lo que contesta GET /llave-publica: {"pem": "...", "huella": "..."}
 #[derive(Deserialize)]
 struct RespuestaLlave {
@@ -54,6 +58,19 @@ pub fn validar_destino(destino: &str) -> Result<SocketAddrV4, ErrorCanal> {
 fn url(destino: &str, ruta: &str) -> Result<String, ErrorCanal> {
     let direccion = validar_destino(destino)?;
     Ok(format!("http://{direccion}{ruta}"))
+}
+
+// Comprueba que el receptor contestó exactamente con el código esperado
+// &ureq::Response: se presta la respuesta solo para mirar su código
+fn exigir_codigo(respuesta: &ureq::Response, esperado: u16) -> Result<(), ErrorCanal> {
+    if respuesta.status() == esperado {
+        Ok(())
+    } else {
+        Err(ErrorCanal::Red(format!(
+            "el receptor respondió con el código {} en lugar de {esperado}",
+            respuesta.status()
+        )))
+    }
 }
 
 // Convierte un error de ureq en uno nuestro, con un mensaje que la persona entienda
@@ -131,10 +148,7 @@ impl Cliente { // Métodos del cliente
     pub fn obtener_llave(&self, destino: &str) -> Result<(String, String), ErrorCanal> {
         let url = url(destino, "/llave-publica")?; // Valida el destino antes de tocar la red
         let respuesta = self.agente.get(&url).call().map_err(error_de_red)?; // ? sale con el error si falló
-        // Los 4xx y 5xx ya llegaron como error; esto atrapa los demás (por ejemplo una redirección 302)
-        if respuesta.status() != 200 {
-            return Err(ErrorCanal::Red(format!("el receptor respondió con el código {}", respuesta.status())));
-        }
+        exigir_codigo(&respuesta, 200)?; // Los 4xx y 5xx ya llegaron como error; esto atrapa lo demás (un 302...)
 
         // take corta la lectura: un receptor malicioso no puede llenarnos la memoria con una respuesta enorme
         let mut cuerpo = Vec::new();
@@ -156,9 +170,28 @@ impl Cliente { // Métodos del cliente
         Ok((llave.pem, llave.huella))
     }
 
-    // POST /registro: manda nuestra llave pública
+    // POST /registro: manda nuestra llave pública. El receptor responde 202 y una persona la aprueba allá;
+    // aquí solo se sabe que la solicitud llegó, no que ya fue aprobada
     pub fn registrar(&self, destino: &str, pem: &str) -> Result<(), ErrorCanal> {
-        todo!("issue #10")
+        let url = url(destino, "/registro")?; // Valida el destino antes de tocar la red
+
+        // Se revisa antes de mandar para dar un error claro, en lugar de esperar el 400 o el 413 del receptor
+        if !pem.starts_with("-----BEGIN PUBLIC KEY-----") {
+            return Err(ErrorCanal::Formato("la llave a registrar no es una llave pública en PEM".to_string()));
+        }
+        if pem.len() > MAX_PEM {
+            return Err(ErrorCanal::Formato("la llave a registrar es demasiado grande".to_string()));
+        }
+
+        // json! arma {"pem": "..."} y se encarga de escapar los saltos de línea del PEM
+        let cuerpo = serde_json::json!({ "pem": pem }).to_string();
+        let respuesta = self
+            .agente
+            .post(&url)
+            .set("Content-Type", "application/json")
+            .send_string(&cuerpo) // Manda el texto como cuerpo (con su Content-Length)
+            .map_err(error_de_red)?;
+        exigir_codigo(&respuesta, 202) // El resultado de esta función es el de la revisión: Ok(()) o el error
     }
 
     // POST /mensaje: manda el paquete leyéndolo del disco y devuelve el acuse
@@ -250,9 +283,9 @@ mod pruebas { // Solo se compila al correr los tests
         (servidor, direccion, rx)
     }
 
-    // Un "servidor" que atiende una sola conexión, guarda la primera línea de la petición y contesta lo
-    // que se le diga. Sirve también de "proxy" falso. Devuelve su dirección y un hilo con la línea recibida
-    fn servidor_falso(respuesta: Vec<u8>) -> (String, JoinHandle<String>) {
+    // Un "servidor" que atiende una sola conexión y contesta lo que se le diga. Sirve también de "proxy" falso.
+    // Devuelve su dirección y un hilo que al terminar entrega (primera línea de la petición, cuerpo)
+    fn servidor_falso(respuesta: Vec<u8>) -> (String, JoinHandle<(String, String)>) {
         let escucha = TcpListener::bind("127.0.0.1:0").unwrap();
         let direccion = escucha.local_addr().unwrap().to_string();
         let hilo = thread::spawn(move || {
@@ -260,16 +293,24 @@ mod pruebas { // Solo se compila al correr los tests
             let mut lector = BufReader::new(conexion.try_clone().unwrap());
             let mut primera = String::new();
             lector.read_line(&mut primera).unwrap();
+            let mut largo = 0usize;
             loop {
-                // Se leen y se descartan las cabeceras hasta la línea vacía
+                // Se leen las cabeceras hasta la línea vacía, apuntando el Content-Length si viene
                 let mut linea = String::new();
                 lector.read_line(&mut linea).unwrap();
                 if linea == "\r\n" || linea.is_empty() {
                     break;
                 }
+                if let Some(valor) = linea.to_ascii_lowercase().strip_prefix("content-length:") {
+                    largo = valor.trim().parse().unwrap();
+                }
             }
+            // Si llegó un cuerpo, se lee completo: cerrar con bytes sin leer haría que el sistema corte la conexión
+            // y el cliente perdería la respuesta
+            let mut cuerpo = vec![0u8; largo];
+            lector.read_exact(&mut cuerpo).unwrap();
             conexion.write_all(&respuesta).unwrap();
-            primera.trim_end().to_string()
+            (primera.trim_end().to_string(), String::from_utf8_lossy(&cuerpo).to_string())
         });
         (direccion, hilo)
     }
@@ -415,6 +456,75 @@ mod pruebas { // Solo se compila al correr los tests
         // El destino no existe de verdad: si la petición llega al "proxy", es que el cliente lo usó
         let (pem, _) = cliente.obtener_llave("10.9.8.7:7878").unwrap();
         assert_eq!(pem, PEM_OK);
-        assert_eq!(hilo.join().unwrap(), "GET http://10.9.8.7:7878/llave-publica HTTP/1.1");
+        assert_eq!(hilo.join().unwrap().0, "GET http://10.9.8.7:7878/llave-publica HTTP/1.1");
+    }
+
+    // ---- registrar ----
+
+    #[test]
+    // Contra el servidor real: el registro llega a la interfaz con la misma llave
+    fn el_registro_llega_al_servidor_real() {
+        let (servidor, direccion, rx) = servidor_real();
+        Cliente::nuevo(None).unwrap().registrar(&direccion, PEM_OK).unwrap();
+        match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            AvisoServidor::RegistroPendiente { pem } => assert_eq!(pem, PEM_OK),
+            _ => panic!("se esperaba RegistroPendiente"),
+        }
+        servidor.detener();
+    }
+
+    #[test]
+    // Una llave que no es PEM o es enorme se rechaza antes de mandar nada
+    fn una_llave_mala_no_se_manda() {
+        let (servidor, direccion, rx) = servidor_real();
+        let cliente = Cliente::nuevo(None).unwrap();
+        let enorme = format!("-----BEGIN PUBLIC KEY-----{}", "a".repeat(MAX_PEM));
+        for mala in ["", "hola", "-----BEGIN PRIVATE KEY-----", enorme.as_str()] {
+            assert!(matches!(cliente.registrar(&direccion, mala), Err(ErrorCanal::Formato(_))), "llave: {mala:.30}");
+        }
+        assert!(rx.try_recv().is_err()); // Al servidor no llegó nada
+        servidor.detener();
+    }
+
+    #[test]
+    // Un destino inválido da error de formato sin tocar la red
+    fn registrar_con_destino_invalido_no_toca_la_red() {
+        let r = Cliente::nuevo(None).unwrap().registrar("equipo.local", PEM_OK);
+        assert!(matches!(r, Err(ErrorCanal::Formato(_))));
+    }
+
+    #[test]
+    // Solo el 202 cuenta como éxito: un 200 o un 400 del receptor son error, con su código en el mensaje
+    fn registrar_exige_el_202() {
+        for (codigo, texto) in [(200, "OK"), (400, "Bad Request"), (503, "Service Unavailable")] {
+            let (direccion, hilo) = servidor_falso(
+                format!("HTTP/1.1 {codigo} {texto}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes(),
+            );
+            let r = Cliente::nuevo(None).unwrap().registrar(&direccion, PEM_OK);
+            match r {
+                Err(ErrorCanal::Red(m)) => assert!(m.contains(&codigo.to_string()), "código {codigo}, mensaje: {m}"),
+                otra => panic!("con {codigo} se esperaba error de red, llegó {otra:?}"),
+            }
+            hilo.join().unwrap();
+        }
+    }
+
+    #[test]
+    // La petición va como POST /registro con un JSON {"pem": ...} (el PEM trae saltos de línea y debe sobrevivir)
+    fn el_registro_manda_un_json_con_la_llave() {
+        let (direccion, hilo) = servidor_falso(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec());
+        Cliente::nuevo(None).unwrap().registrar(&direccion, PEM_OK).unwrap();
+        let (linea, cuerpo) = hilo.join().unwrap();
+        assert_eq!(linea, "POST /registro HTTP/1.1");
+        let json: serde_json::Value = serde_json::from_str(&cuerpo).unwrap();
+        assert_eq!(json["pem"], PEM_OK);
+    }
+
+    #[test]
+    // Con proxy, el POST también pasa por él en forma absoluta
+    fn registrar_pasa_por_el_proxy() {
+        let (proxy, hilo) = servidor_falso(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec());
+        Cliente::nuevo(Some(&proxy)).unwrap().registrar("10.9.8.7", PEM_OK).unwrap();
+        assert_eq!(hilo.join().unwrap().0, "POST http://10.9.8.7:7878/registro HTTP/1.1");
     }
 }

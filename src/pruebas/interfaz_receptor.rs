@@ -21,6 +21,12 @@ fn llaves() -> &'static (Identidad, Identidad) {
     })
 }
 
+// Una copia de las llaves del receptor, para dársela al hilo
+fn identidad_receptor() -> Identidad {
+    let (receptor, _) = llaves();
+    Identidad { privada: receptor.privada.clone(), publica: receptor.publica.clone() }
+}
+
 // Un receptor con las llaves de prueba que ya aprobó al emisor de la demo
 fn contexto(modo_defensa: bool) -> ContextoReceptor {
     let (receptor, emisor) = llaves();
@@ -95,10 +101,10 @@ fn esperar(receptor: &Receptor, vistos: &mut Vec<Aviso>, buscado: impl Fn(&Aviso
 fn el_hilo_recibe_una_demo_completa() {
     let datos = carpeta();
     let recibidos = carpeta();
-    let receptor = Receptor::iniciar(datos.clone(), recibidos.clone(), egui::Context::default());
+    let receptor = Receptor::iniciar(identidad_receptor(), datos.clone(), recibidos.clone(), egui::Context::default());
     let mut avisos = Vec::new();
 
-    assert!(esperar(&receptor, &mut avisos, |a| matches!(a, Aviso::Listo { .. })), "el hilo no cargó sus llaves");
+    assert!(esperar(&receptor, &mut avisos, |a| matches!(a, Aviso::Listo)), "el hilo no cargó sus llaves");
     receptor.ordenar(Orden::Simular(Escenario::SinAlteracion));
     assert!(esperar(&receptor, &mut avisos, |a| matches!(a, Aviso::RegistroPendiente { .. })), "no pidió registro");
     receptor.ordenar(Orden::Registro { aprobar: true });
@@ -109,7 +115,7 @@ fn el_hilo_recibe_una_demo_completa() {
     // El último aviso es el acuse: pasó, va firmado por este receptor y el archivo quedó guardado
     let Some(Aviso::Terminado { acuse, ruta }) = avisos.pop() else { panic!("el último aviso no es Terminado") };
     assert!(acuse.ok, "falló en {:?}", acuse.paso_fallido);
-    let publica = Identidad::cargar_o_generar(&datos.join("llaves")).unwrap().publica;
+    let publica = llaves().0.publica.clone();
     tsubakidrop::acuse::verificar(&acuse, &publica).expect("el acuse debió ir firmado");
     let ruta = ruta.expect("debió guardarse");
     assert_eq!(fs::metadata(&ruta).unwrap().len(), TAM_DEMO as u64);
@@ -130,9 +136,9 @@ fn el_hilo_recibe_una_demo_completa() {
 fn rechazar_registro_y_rechazar_envio() {
     let datos = carpeta();
     let recibidos = carpeta();
-    let receptor = Receptor::iniciar(datos.clone(), recibidos.clone(), egui::Context::default());
+    let receptor = Receptor::iniciar(identidad_receptor(), datos.clone(), recibidos.clone(), egui::Context::default());
     let mut avisos = Vec::new();
-    assert!(esperar(&receptor, &mut avisos, |a| matches!(a, Aviso::Listo { .. })));
+    assert!(esperar(&receptor, &mut avisos, |a| matches!(a, Aviso::Listo)));
 
     receptor.ordenar(Orden::Simular(Escenario::SinAlteracion));
     assert!(esperar(&receptor, &mut avisos, |a| matches!(a, Aviso::RegistroPendiente { .. })));

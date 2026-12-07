@@ -4,9 +4,6 @@
 //! Las animaciones no guardan cuadros: guardan cuándo empezó cada cambio, y en cada cuadro
 //! se calcula cómo debe verse según el tiempo que ha pasado desde entonces.
 
-// Quitar al conectar la pantalla Recibir (commit 3): hasta entonces nadie usa este módulo
-#![allow(dead_code)]
-
 use super::tema; // Los colores del proyecto
 use eframe::egui::{self, vec2, Color32, Pos2, Shape, Stroke, Vec2};
 use std::f32::consts::TAU; // TAU = 2π, una vuelta completa en radianes
@@ -22,7 +19,7 @@ const CAIDA: f64 = 1.4;
 
 /// Café del pétalo marchito y naranja de su orilla (no están en el tema).
 const MARCHITO: Color32 = Color32::from_rgb(0x5e, 0x3b, 0x24);
-const NARANJA: Color32 = Color32::from_rgb(0xf0, 0xa0, 0x4b);
+pub const NARANJA: Color32 = Color32::from_rgb(0xf0, 0xa0, 0x4b); // También lo usa la lista de pasos de Recibir
 
 /// Dorado oscuro del centro de la flor.
 const DORADO_OSCURO: Color32 = Color32::from_rgb(0xb5, 0x85, 0x2a);
@@ -72,6 +69,7 @@ impl Camelia {
     }
 
     /// Cómo se ve un pétalo ahora mismo.
+    #[cfg(test)] // Solo lo usan las pruebas
     pub fn estado(&self, indice: usize) -> Option<Petalo> {
         self.petalos.get(indice).map(|p| p.0)
     }

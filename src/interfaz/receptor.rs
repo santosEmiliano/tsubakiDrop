@@ -4,9 +4,6 @@
 //! Mientras no exista el servidor (#9), los envíos llegan de la demostración: se arma un
 //! paquete real con el emisor de la librería, se altera como lo haría un atacante y se procesa.
 
-// Quitar al conectar la pantalla Recibir (commit 3): hasta entonces nadie usa este módulo
-#![allow(dead_code)]
-
 use base64::{engine::general_purpose::STANDARD, Engine}; // Base64 estándar, como el resto del proyecto
 use chrono::Utc; // La hora en que empieza a llegar un envío
 use eframe::egui; // Para pedirle a la ventana que se vuelva a dibujar
@@ -76,7 +73,7 @@ pub enum Orden {
 
 /// Lo que el hilo del receptor le cuenta a la ventana.
 pub enum Aviso {
-    Listo { huella: String }, // Ya cargó sus llaves; esta es la huella de su llave pública
+    Listo, // Ya está esperando órdenes
     RegistroPendiente { huella: String }, // Un emisor quiere registrarse; la huella la declara él
     Solicitud { ip: String, huella_emisor: String, tamano: u64 }, // Alguien quiere enviar; nada de esto está verificado
     Avance(Avance), // Un paso de procesar o el avance en bytes
@@ -91,12 +88,13 @@ pub struct Receptor {
 }
 
 impl Receptor {
-    /// Crea el hilo del receptor. `ventana` sirve para pedir que se redibuje al llegar un aviso.
-    pub fn iniciar(dir_datos: PathBuf, dir_recibidos: PathBuf, ventana: egui::Context) -> Self {
+    /// Crea el hilo del receptor con las llaves de este equipo (las mismas que muestra Llaves).
+    /// `ventana` sirve para pedir que se redibuje al llegar un aviso.
+    pub fn iniciar(identidad: Identidad, dir_datos: PathBuf, dir_recibidos: PathBuf, ventana: egui::Context) -> Self {
         let (tx_orden, rx_orden) = mpsc::channel(); // Canal de la ventana hacia el hilo
         let (tx_aviso, rx_aviso) = mpsc::channel(); // Canal del hilo hacia la ventana
         // move: el hilo se lleva sus propias copias de todo lo que usa
-        thread::spawn(move || trabajar(dir_datos, dir_recibidos, rx_orden, tx_aviso, ventana));
+        thread::spawn(move || trabajar(identidad, dir_datos, dir_recibidos, rx_orden, tx_aviso, ventana));
         Self { ordenes: tx_orden, avisos: rx_aviso }
     }
 
@@ -112,7 +110,7 @@ impl Receptor {
     }
 }
 
-/// Las dos carpetas de la app: datos (llaves y demo) y recibidos.
+/// Las dos carpetas de la app: datos (archivos de la demo) y recibidos.
 // var_os regresa Option: None si la variable no existe
 pub fn carpetas() -> (PathBuf, PathBuf) {
     let datos = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".")).join("tsubakiDrop");
@@ -126,7 +124,7 @@ pub fn carpetas() -> (PathBuf, PathBuf) {
 /// Lo que el hilo recuerda mientras vive.
 struct Hilo {
     ctx: ContextoReceptor, // Llaves, emisores aprobados, lo ya visto, modo defensa y carpeta
-    dir_datos: PathBuf, // Donde viven las llaves y los archivos de la demo
+    dir_datos: PathBuf, // Donde viven las llaves del emisor de la demo y sus archivos
     avisos: Sender<Aviso>, // Para contarle cosas a la ventana
     ventana: egui::Context, // Para pedirle que se redibuje
     demo: Option<Identidad>, // Las llaves del emisor de la demo; se cargan la primera vez
@@ -135,18 +133,8 @@ struct Hilo {
     envio: Option<PathBuf>, // El paquete que espera el «¿Aceptar envío?»
 }
 
-// El cuerpo del hilo: carga las llaves y atiende órdenes hasta que se cierre la ventana
-fn trabajar(dir_datos: PathBuf, dir_recibidos: PathBuf, ordenes: Receiver<Orden>, avisos: Sender<Aviso>, ventana: egui::Context) {
-    // Las llaves de este equipo: si no existen, se crean (tarda unos segundos la primera vez)
-    let identidad = match Identidad::cargar_o_generar(&dir_datos.join("llaves")) {
-        Ok(identidad) => identidad,
-        Err(e) => {
-            let _ = avisos.send(Aviso::Error(format!("no se pudieron cargar las llaves: {e}")));
-            ventana.request_repaint();
-            return; // Sin llaves no hay receptor
-        }
-    };
-    let huella = rsa_llaves::huella(&identidad.publica);
+// El cuerpo del hilo: atiende órdenes hasta que se cierre la ventana
+fn trabajar(identidad: Identidad, dir_datos: PathBuf, dir_recibidos: PathBuf, ordenes: Receiver<Orden>, avisos: Sender<Aviso>, ventana: egui::Context) {
     let ctx = ContextoReceptor {
         identidad,
         emisores: HashMap::new(),
@@ -155,7 +143,7 @@ fn trabajar(dir_datos: PathBuf, dir_recibidos: PathBuf, ordenes: Receiver<Orden>
         dir_recibidos,
     };
     let mut hilo = Hilo { ctx, dir_datos, avisos, ventana, demo: None, registro: None, escenario_en_espera: None, envio: None };
-    hilo.avisar(Aviso::Listo { huella });
+    hilo.avisar(Aviso::Listo);
 
     // for sobre un Receiver espera cada orden; termina cuando la ventana se cierra y suelta su Sender
     for orden in ordenes {

@@ -1,8 +1,4 @@
-//! Envío en curso: en otro hilo consigue la llave del receptor, cifra el paquete, lo manda
-//! con el `Cliente` de Santos y comprueba el acuse. La ventana va mostrando los pasos.
-//!
-//! La red se usa a través del rasgo `Red`, que tiene la misma forma que el `Cliente`.
-//! En la app lo cumple `RedReal` (el `Cliente` de verdad); en las pruebas, un receptor falso.
+// [Tsubaki-2AUZKE]
 
 use super::enviar::Destino;
 use std::fs::{self, File};
@@ -18,76 +14,70 @@ use tsubakidrop::error::ErrorCanal;
 use tsubakidrop::evento::{Avance, Evento, PASOS_EMISOR};
 use tsubakidrop::red::cliente::Cliente;
 
-/// Nombre del paso extra que va antes de los de la librería: conseguir la llave del receptor.
+// [Tsubaki-SYX3LZ]
 pub const PASO_LLAVE: &str = "1 Llave del receptor";
 
-/// Paso de mandar el paquete por la red (avanza con los bytes enviados).
+// [Tsubaki-HCV9UJ]
 pub const PASO_ENVIO: &str = "Envío";
 
-/// Último paso: comprobar el acuse firmado que contesta el receptor.
+// [Tsubaki-JA2ZMS]
 pub const PASO_ACUSE: &str = "Acuse";
 
-/// Cuántos pasos se muestran: la llave, los 6 del emisor, el envío y el acuse.
+// [Tsubaki-TQQV6B]
 pub const TOTAL_PASOS: usize = 1 + PASOS_EMISOR.len() + 2;
 
-/// Los nombres de los pasos en el orden en que se hacen.
+// [Tsubaki-V2DWPT]
 pub fn nombres_pasos() -> Vec<&'static str> {
-    // `once` = un iterador de un solo elemento; `chain` le pega los demás detrás
     std::iter::once(PASO_LLAVE).chain(PASOS_EMISOR).chain([PASO_ENVIO, PASO_ACUSE]).collect()
 }
 
-/// Lo que el envío necesita de la red. Tiene la misma forma que el `Cliente` de Santos.
-// `Send + Sync` = se puede usar desde otro hilo (el del envío)
+// [Tsubaki-KTFX6P]
 pub trait Red: Send + Sync {
-    /// La llave pública del receptor como (PEM, huella), igual que `Cliente::obtener_llave`.
+    // [Tsubaki-42YBFX]
     fn obtener_llave(&self, destino: &Destino) -> Result<(String, String), ErrorCanal>;
-    /// Manda el paquete ya armado y regresa el acuse, igual que `Cliente::enviar_con_avance`.
-    // `&mut dyn FnMut(u64, u64)` = cualquier closure que reciba (hechos, total) y pueda cambiar cosas
+    // [Tsubaki-YTFUA4]
     fn enviar(&self, destino: &Destino, paquete: &Path, avisar: &mut dyn FnMut(u64, u64)) -> Result<Acuse, ErrorCanal>;
 }
 
-/// La red de verdad: el `Cliente` HTTP de Santos.
+// [Tsubaki-D8D7FE]
 pub struct RedReal {
     cliente: Cliente,
 }
 
-// La dirección como la pide el Cliente: "IP:puerto"
+// [Tsubaki-HGDXTK]
 fn direccion(destino: &Destino) -> String {
     format!("{}:{}", destino.ip, destino.puerto)
 }
 
-// "RedReal cumple con Red": cada método solo le pasa la dirección al Cliente
 impl Red for RedReal {
+    // [Tsubaki-RDNP7E]
     fn obtener_llave(&self, destino: &Destino) -> Result<(String, String), ErrorCanal> {
         self.cliente.obtener_llave(&direccion(destino))
     }
 
+    // [Tsubaki-KGTH33]
     fn enviar(&self, destino: &Destino, paquete: &Path, avisar: &mut dyn FnMut(u64, u64)) -> Result<Acuse, ErrorCanal> {
         self.cliente.enviar_con_avance(&direccion(destino), paquete, avisar)
     }
 }
 
-/// La red que usa la app. `proxy` es el de Burp ("127.0.0.1:8080") o `None` para ir directo.
-// `Arc<dyn Red>` = "cualquier cosa que cumpla Red", compartida entre hilos
+// [Tsubaki-GSKKBX]
 pub fn red_actual(proxy: Option<&str>) -> Result<Arc<dyn Red>, ErrorCanal> {
     Ok(Arc::new(RedReal { cliente: Cliente::nuevo(proxy)? }))
 }
 
-/// Carpeta donde se arman los paquetes antes de mandarlos (dentro de la temporal del sistema).
+// [Tsubaki-C45HYT]
 pub fn carpeta_paquetes() -> PathBuf {
     std::env::temp_dir().join("tsubakidrop")
 }
 
-/// Cuánto debe tener un paquete sin tocarse para considerarlo abandonado (la app se cerró a la mitad).
-/// Es mucho más de lo que tarda cualquier envío: Así no se borra el de otra copia de la app abierta.
+// [Tsubaki-8W4JLS]
 pub const EDAD_ABANDONADO: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
 
-/// Borra de `dir` los archivos que llevan más de `edad` sin modificarse. Si algo falla, no pasa nada.
+// [Tsubaki-YHWW85]
 pub fn limpiar_viejos(dir: &Path, edad: std::time::Duration) {
-    let Ok(entradas) = fs::read_dir(dir) else { return }; // let else: Si la carpeta no existe, no hay nada que hacer
-    // `flatten` se salta las entradas que dieron error
+    let Ok(entradas) = fs::read_dir(dir) else { return };
     for entrada in entradas.flatten() {
-        // elapsed = cuánto tiempo ha pasado desde la última modificación
         let viejo = entrada.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|e| e >= edad);
         if viejo && entrada.path().is_file() {
             let _ = fs::remove_file(entrada.path());
@@ -95,25 +85,23 @@ pub fn limpiar_viejos(dir: &Path, edad: std::time::Duration) {
     }
 }
 
-/// Lo que el hilo del envío le manda a la ventana.
+// [Tsubaki-XTL3RE]
 enum Mensaje {
-    Avance(Avance),             // Un paso terminado o bytes procesados
-    Fin(Result<Acuse, String>), // El acuse ya comprobado, o por qué falló
+    Avance(Avance),
+    Fin(Result<Acuse, String>),
 }
 
-/// Un envío en curso (o ya terminado).
+// [Tsubaki-JGWFUS]
 pub struct Envio {
     rx: Receiver<Mensaje>,
     pub destino: Destino,
-    pub pasos: Vec<Evento>,                // Pasos terminados, en orden (el último puede ser un fallo)
-    pub bytes: Option<(u64, u64)>,         // (hechos, total) del paso que va a la mitad
-    pub fin: Option<Result<Acuse, String>>, // `None` mientras sigue trabajando
+    pub pasos: Vec<Evento>,
+    pub bytes: Option<(u64, u64)>,
+    pub fin: Option<Result<Acuse, String>>,
 }
 
 impl Envio {
-    /// Lanza el hilo que hace todo el envío. El paquete se arma en `dir` y se borra al final.
-    /// `emparejada` es la llave (PEM) que quedó del emparejamiento; si hay, se usa esa.
-    /// `repintar` se llama desde ese hilo con cada avance, para que la ventana se redibuje.
+    // [Tsubaki-7NX5JW]
     pub fn iniciar(
         red: Arc<dyn Red>,
         identidad: Arc<Identidad>,
@@ -124,10 +112,8 @@ impl Envio {
         repintar: impl Fn() + Send + 'static,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
-        let para_el_hilo = destino.clone(); // El hilo necesita su propia copia
-        // `move` mete en el hilo todo lo que usa: red, identidad, contenido, la copia del destino, dir, tx
+        let para_el_hilo = destino.clone();
         thread::spawn(move || {
-            // `&*red` = de Arc<dyn Red> a &dyn Red (entramos al Arc y prestamos lo de adentro)
             let trabajo = Trabajo { red: &*red, destino: &para_el_hilo, tx: &tx, repintar: &repintar };
             let resultado = trabajo.hacer(&identidad, &contenido, emparejada.as_deref(), &dir);
             let _ = tx.send(Mensaje::Fin(resultado.map_err(|e| e.to_string())));
@@ -136,25 +122,23 @@ impl Envio {
         Self { rx, destino, pasos: Vec::new(), bytes: None, fin: None }
     }
 
-    /// Un envío que no pudo ni empezar: ya viene terminado con el error.
+    // [Tsubaki-35LTHD]
     pub fn fallido(destino: Destino, motivo: String) -> Self {
-        let (_, rx) = mpsc::channel(); // Canal sin nadie que mande
+        let (_, rx) = mpsc::channel();
         Self { rx, destino, pasos: Vec::new(), bytes: None, fin: Some(Err(motivo)) }
     }
 
-    /// Recoge los avisos que llegaron, sin esperar. Se llama en cada cuadro.
+    // [Tsubaki-EX7F7K]
     pub fn revisar(&mut self) {
         loop {
             match self.rx.try_recv() {
                 Ok(Mensaje::Avance(Avance::Paso(evento))) => {
                     self.pasos.push(evento);
-                    self.bytes = None; // El siguiente paso empieza de cero
+                    self.bytes = None;
                 }
-                // Los campos se llaman igual que las variables: `hechos` equivale a `hechos: hechos`
                 Ok(Mensaje::Avance(Avance::Bytes { hechos, total })) => self.bytes = Some((hechos, total)),
                 Ok(Mensaje::Fin(resultado)) => self.fin = Some(resultado),
-                Err(TryRecvError::Empty) => break, // No hay más por ahora
-                // El hilo terminó. Si no alcanzó a mandar Fin (por un panic), lo decimos
+                Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     if self.fin.is_none() {
                         self.fin = Some(Err("el envío se interrumpió".into()));
@@ -165,25 +149,23 @@ impl Envio {
         }
     }
 
-    /// Qué tanto lleva, de 0 a 1.
+    // [Tsubaki-S78XMD]
     pub fn progreso(&self) -> f32 {
         let hechos = self.pasos.iter().filter(|e| e.ok).count();
         progreso(hechos, self.bytes, TOTAL_PASOS)
     }
 }
 
-/// Avance de 0 a 1: los pasos completos más la parte que lleva el paso actual.
+// [Tsubaki-NENKU7]
 pub fn progreso(hechos: usize, bytes: Option<(u64, u64)>, total: usize) -> f32 {
     let parcial = match bytes {
-        // Solo si hay un total y todavía falta algún paso
         Some((h, t)) if t > 0 && hechos < total => (h as f32 / t as f32).min(1.0),
         _ => 0.0,
     };
     ((hechos as f32 + parcial) / total as f32).clamp(0.0, 1.0)
 }
 
-/// Lo que comparten los pasos del hilo: a quién se envía y por dónde se avisa.
-// `'a` = todas estas referencias viven lo mismo que el hilo que las presta
+// [Tsubaki-GEYJ7E]
 struct Trabajo<'a> {
     red: &'a dyn Red,
     destino: &'a Destino,
@@ -192,14 +174,13 @@ struct Trabajo<'a> {
 }
 
 impl Trabajo<'_> {
-    /// Manda un aviso a la ventana y le pide redibujar.
+    // [Tsubaki-C6KFGX]
     fn avisar(&self, a: Avance) {
         let _ = self.tx.send(Mensaje::Avance(a));
-        (self.repintar)(); // Paréntesis: se llama al closure guardado en el campo
+        (self.repintar)();
     }
 
-    /// Corre un paso: si sale bien avisa `ok` con su detalle; si falla, avisa el fallo y lo regresa.
-    // `FnOnce() -> Result<T, _>` = un closure que se llama una vez y da un T o un error
+    // [Tsubaki-DP8QYY]
     fn paso<T>(&self, nombre: &str, hacer: impl FnOnce() -> Result<(T, String), ErrorCanal>) -> Result<T, ErrorCanal> {
         match hacer() {
             Ok((valor, detalle)) => {
@@ -213,34 +194,29 @@ impl Trabajo<'_> {
         }
     }
 
-    /// Todo el envío, paso por paso. El primer `?` que falle termina aquí con su error.
+    // [Tsubaki-TYA7EF]
     fn hacer(&self, identidad: &Identidad, contenido: &Contenido, emparejada: Option<&str>, dir: &Path) -> Result<Acuse, ErrorCanal> {
-        // Paso 1: la llave del receptor
         let publica = self.paso(PASO_LLAVE, || {
             let publica = llave_del_receptor(self.red, self.destino, emparejada)?;
             let como = if emparejada.is_some() { "emparejada" } else { "pedida al receptor" };
             Ok((publica.clone(), format!("{como}, huella {}", rsa_llaves::huella(&publica))))
         })?;
 
-        // Pasos 2 a 6 y la firma: los hace la librería y va avisando
         fs::create_dir_all(dir)?;
-        let ruta = dir.join(format!("paquete-{}.tsubaki", uuid::Uuid::new_v4())); // Nombre que nunca se repite
+        let ruta = dir.join(format!("paquete-{}.tsubaki", uuid::Uuid::new_v4()));
         let mut avisar = |a: Avance| self.avisar(a);
         emisor_flujo::armar_paquete(contenido, &publica, identidad, &ruta, &mut avisar)?;
 
-        // Envío y acuse. Pase lo que pase, el paquete se borra después: ya no sirve para nada
         let resultado = self.mandar_y_comprobar(&ruta, &publica);
         let _ = fs::remove_file(&ruta);
         resultado
     }
 
-    /// Manda el paquete y comprueba que el acuse sea del receptor y de ESTE paquete.
+    // [Tsubaki-LF95ZT]
     fn mandar_y_comprobar(&self, ruta: &Path, publica: &rsa::RsaPublicKey) -> Result<Acuse, ErrorCanal> {
-        // El SHA-512 de lo que se manda, para compararlo con el que dice el acuse
         let sha512 = hashes::sha512_hex(File::open(ruta)?)?;
 
         let acuse = self.paso(PASO_ENVIO, || {
-            // Cada MiB enviado se avisa como bytes del paso actual
             let mut bytes = |hechos, total| self.avisar(Avance::Bytes { hechos, total });
             let acuse = self.red.enviar(self.destino, ruta, &mut bytes)?;
             Ok((acuse, "el receptor contestó".to_string()))
@@ -254,37 +230,31 @@ impl Trabajo<'_> {
     }
 }
 
-/// La llave con la que se cifra: la del emparejamiento si hay; si no, se pide a la red y se
-/// revisa que la huella que dijo corresponda a esa llave y a la que anunció el equipo.
+// [Tsubaki-JWTCKK]
 fn llave_del_receptor(red: &dyn Red, destino: &Destino, emparejada: Option<&str>) -> Result<rsa::RsaPublicKey, ErrorCanal> {
-    // Emparejado: esa llave ya se comprobó con el código de 6 dígitos; pedir otra la sustituiría
     if let Some(pem) = emparejada {
         return rsa_llaves::publica_desde_pem(pem);
     }
     let (pem, huella) = red.obtener_llave(destino)?;
     let publica = rsa_llaves::publica_desde_pem(&pem)?;
-    let calculada = rsa_llaves::huella(&publica); // La huella la calculamos nosotros
+    let calculada = rsa_llaves::huella(&publica);
     if calculada != huella {
         return Err(ErrorCanal::Formato("la huella que mandó el receptor no corresponde a su llave".into()));
     }
-    // Si se eligió desde el radar, la llave tiene que ser la del equipo que se anunció
     if destino.huella.as_ref().is_some_and(|anunciada| *anunciada != calculada) {
         return Err(ErrorCanal::Formato("la llave que contestó no es la del equipo que se anunció".into()));
     }
     Ok(publica)
 }
 
-/// Un acuse solo cuenta si lo firmó el receptor, habla de este paquete y dice que todo pasó.
+// [Tsubaki-WRCFTG]
 fn comprobar_acuse(acuse: &Acuse, publica: &rsa::RsaPublicKey, sha512: &str) -> Result<(), ErrorCanal> {
-    // Primero la firma: si no es suya, nada de lo que diga sirve
     acuse::verificar(acuse, publica)
         .map_err(|_| ErrorCanal::Formato("la firma del acuse no es del receptor".into()))?;
-    // `coincide` compara en tiempo constante
     if !hashes::coincide(&acuse.sha512_paquete, sha512) {
         return Err(ErrorCanal::Formato("el acuse habla de otro paquete".into()));
     }
     if !acuse.ok {
-        // `as_deref().unwrap_or(..)` = el texto del paso, o uno fijo si no vino
         let paso = acuse.paso_fallido.as_deref().unwrap_or("sin paso");
         return Err(ErrorCanal::Validacion { paso: paso.to_string(), motivo: "el receptor rechazó el paquete".into() });
     }
@@ -301,8 +271,6 @@ mod pruebas {
     use tsubakidrop::acuse;
     use tsubakidrop::cripto::hashes;
 
-    /// Una sola identidad para todas las pruebas: generar RSA 3072 tarda.
-    // `OnceLock` = se llena la primera vez que alguien la pide y luego todos usan la misma
     fn identidad() -> Arc<Identidad> {
         static IDENTIDAD: OnceLock<Arc<Identidad>> = OnceLock::new();
         IDENTIDAD
@@ -313,7 +281,6 @@ mod pruebas {
             .clone()
     }
 
-    /// Nuestra llave en PEM y su huella, como las contestaría un receptor que fuera este equipo.
     fn mi_llave() -> (String, String) {
         let ident = identidad();
         (rsa_llaves::publica_a_pem(&ident.publica).unwrap(), rsa_llaves::huella(&ident.publica))
@@ -327,18 +294,15 @@ mod pruebas {
         Destino { nombre: "MacBook Air".into(), ip: Ipv4Addr::new(10, 0, 0, 2), puerto: 7878, huella: None }
     }
 
-    /// Cómo se porta el receptor falso al recibir el paquete.
     #[derive(Clone, Copy, PartialEq)]
     enum Modo {
-        Bien,        // Acuse correcto y firmado
-        FirmaMala,   // Acuse con la firma alterada
-        OtroPaquete, // Acuse firmado, pero de otro paquete (otro SHA-512)
-        Rechaza,     // Acuse firmado que dice que falló el paso B
-        NoContesta,  // Se cae la conexión al enviar
+        Bien,
+        FirmaMala,
+        OtroPaquete,
+        Rechaza,
+        NoContesta,
     }
 
-    /// Receptor de mentiras: contesta con nuestra propia llave (así nuestra privada firma el
-    /// acuse como si fuera la suya) y responde al envío según `modo`.
     struct ReceptorFalso {
         llave: Result<(String, String), &'static str>,
         modo: Modo,
@@ -360,7 +324,7 @@ mod pruebas {
                 return Err(ErrorCanal::Red("se perdió la conexión".into()));
             }
             let total = std::fs::metadata(paquete)?.len();
-            avisar(total, total); // Como el Cliente: avisa al terminar de mandar
+            avisar(total, total);
             let mut sha = hashes::sha512_hex(File::open(paquete)?)?;
             if self.modo == Modo::OtroPaquete {
                 sha = "0".repeat(128);
@@ -370,19 +334,18 @@ mod pruebas {
                 id: "id-de-prueba".into(),
                 sha512_paquete: sha,
                 ok: !rechaza,
-                paso_fallido: rechaza.then(|| "B Firma".to_string()), // Some solo si rechaza
+                paso_fallido: rechaza.then(|| "B Firma".to_string()),
                 eventos: vec![if rechaza { Evento::fallo("B Firma", "no coincide") } else { Evento::ok("13 SHA-384", "coincide") }],
                 firma: String::new(),
             };
             acuse::firmar(&mut a, &identidad().privada)?;
             if self.modo == Modo::FirmaMala {
-                a.eventos[0].detalle.push('!'); // Se altera después de firmar
+                a.eventos[0].detalle.push('!');
             }
             Ok(a)
         }
     }
 
-    /// Lanza un envío de texto con la red dada y espera a que termine (máximo 60 s).
     fn enviar_texto(red: Arc<dyn Red>, destino: Destino, emparejada: Option<String>, dir: &Path) -> Envio {
         let mut envio =
             Envio::iniciar(red, identidad(), Contenido::Texto("hola, Harim".into()), destino, emparejada, dir.to_path_buf(), || {});
@@ -390,7 +353,6 @@ mod pruebas {
         envio
     }
 
-    /// Llama `revisar` hasta que el envío termine (máximo 60 s).
     fn esperar(envio: &mut Envio) {
         let limite = Instant::now() + Duration::from_secs(60);
         while envio.fin.is_none() && Instant::now() < limite {
@@ -399,12 +361,10 @@ mod pruebas {
         }
     }
 
-    /// Cuántos archivos hay en la carpeta (0 si ni existe).
     fn archivos_en(dir: &Path) -> usize {
         std::fs::read_dir(dir).map(|l| l.count()).unwrap_or(0)
     }
 
-    /// El último paso que llegó y si salió bien.
     fn ultimo(envio: &Envio) -> (&str, bool) {
         let e = envio.pasos.last().expect("debía haber al menos un paso");
         (e.paso.as_str(), e.ok)
@@ -415,9 +375,7 @@ mod pruebas {
         assert_eq!(progreso(0, None, 7), 0.0);
         assert_eq!(progreso(7, None, 7), 1.0);
         assert!((progreso(3, None, 7) - 3.0 / 7.0).abs() < 1e-6);
-        // A la mitad del paso 4: 3 pasos completos y medio
         assert!((progreso(3, Some((50, 100)), 7) - 3.5 / 7.0).abs() < 1e-6);
-        // Datos raros no se salen de 0..1
         assert_eq!(progreso(7, Some((50, 100)), 7), 1.0);
         assert_eq!(progreso(0, Some((5, 0)), 7), 0.0);
     }
@@ -439,18 +397,16 @@ mod pruebas {
             Some(Ok(a)) => assert!(a.ok && a.id == "id-de-prueba"),
             otro => panic!("debía terminar bien: {otro:?}"),
         }
-        // Los 9 pasos, en orden y todos bien
         let hechos: Vec<&str> = envio.pasos.iter().map(|e| e.paso.as_str()).collect();
         assert_eq!(hechos, nombres_pasos());
         assert!(envio.pasos.iter().all(|e| e.ok));
         assert_eq!(envio.progreso(), 1.0);
-        assert_eq!(archivos_en(&dir), 0); // El paquete ya se mandó: no se queda en disco
+        assert_eq!(archivos_en(&dir), 0);
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn con_emparejamiento_se_usa_esa_llave_sin_pedirla_otra_vez() {
-        // Si se pidiera la llave a la red, fallaría
         let red = Arc::new(ReceptorFalso { llave: Err("no debía preguntarse"), modo: Modo::Bien });
         let dir = carpeta();
         let envio = enviar_texto(red, destino(), Some(mi_llave().0), &dir);
@@ -461,7 +417,6 @@ mod pruebas {
 
     #[test]
     fn si_la_huella_no_corresponde_a_la_llave_no_se_cifra_nada() {
-        // Un receptor que manda una llave pero dice que su huella es otra
         let red = Arc::new(ReceptorFalso { llave: Ok((mi_llave().0, "AAAA BBBB CCCC DDDD EEEE FFFF 0000 1111".into())), modo: Modo::Bien });
         let dir = carpeta();
         let envio = enviar_texto(red, destino(), None, &dir);
@@ -473,7 +428,6 @@ mod pruebas {
 
     #[test]
     fn si_la_llave_no_es_la_del_equipo_anunciado_no_se_cifra_nada() {
-        // El radar mostró un equipo con una huella, pero en esa IP contesta otra llave
         let mut d = destino();
         d.huella = Some("9F3A 22C1 7B0E 4D55 A1C8 03F2 6E91 BB47".into());
         let dir = carpeta();
@@ -518,8 +472,8 @@ mod pruebas {
         );
         esperar(&mut envio);
         assert!(matches!(envio.fin, Some(Err(_))));
-        assert_eq!(ultimo(&envio), (PASOS_EMISOR[0], false)); // "2 Captura"
-        assert_eq!(archivos_en(&dir), 0); // Nada a medias
+        assert_eq!(ultimo(&envio), (PASOS_EMISOR[0], false));
+        assert_eq!(archivos_en(&dir), 0);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -581,14 +535,10 @@ mod pruebas {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    // ---- De punta a punta: Cliente real → Servidor real → receptor_flujo real ----
-
     use std::sync::Mutex;
     use tsubakidrop::receptor_flujo::{self, ContextoReceptor};
     use tsubakidrop::red::servidor::{AvisoServidor, Manejador, Servidor};
 
-    /// El receptor de Harim detrás del servidor de Santos, sin ventana.
-    // `Mutex` = candado: `procesar` recibe `&self` y el contexto se modifica (anota lo visto)
     struct ReceptorReal {
         ctx: Mutex<ContextoReceptor>,
         pem: String,
@@ -601,7 +551,7 @@ mod pruebas {
         }
 
         fn procesar(&self, cuerpo: &Path) -> Acuse {
-            let mut ctx = self.ctx.lock().unwrap(); // Se toma el candado mientras se valida
+            let mut ctx = self.ctx.lock().unwrap();
             receptor_flujo::procesar(cuerpo, &mut ctx, chrono::Utc::now(), &mut |_| {})
                 .expect("el receptor debía poder firmar el acuse")
                 .acuse
@@ -610,12 +560,10 @@ mod pruebas {
 
     #[test]
     fn de_punta_a_punta_el_receptor_real_valida_y_firma_el_acuse() {
-        // El receptor tiene sus propias llaves (otras, no las del emisor)
         let dir_receptor = carpeta();
         let llaves_receptor = Identidad::cargar_o_generar(&dir_receptor.join("llaves")).unwrap();
         let pem = rsa_llaves::publica_a_pem(&llaves_receptor.publica).unwrap();
         let huella = rsa_llaves::huella(&llaves_receptor.publica);
-        // Con modo defensa: solo acepta emisores aprobados, y el nuestro lo está
         let emisor = identidad();
         let emisores = [(rsa_llaves::huella(&emisor.publica), emisor.publica.clone())].into_iter().collect();
         let ctx = ContextoReceptor {
@@ -627,7 +575,6 @@ mod pruebas {
         };
         let receptor = Arc::new(ReceptorReal { ctx: Mutex::new(ctx), pem, huella: huella.clone() });
 
-        // El servidor en un puerto libre, y una "persona" que acepta la primera solicitud
         let (tx, rx) = mpsc::channel();
         let servidor = Servidor::iniciar("127.0.0.1:0", receptor, tx, Duration::from_secs(10)).unwrap();
         let puerto: u16 = servidor.direccion().unwrap().rsplit(':').next().unwrap().parse().unwrap();
@@ -639,7 +586,6 @@ mod pruebas {
             }
         });
 
-        // Como si se hubiera elegido en el radar: con la huella que anunció
         let d = Destino { nombre: "Receptor".into(), ip: Ipv4Addr::LOCALHOST, puerto, huella: Some(huella) };
         let dir = carpeta();
         let envio = enviar_texto(red_actual(None).unwrap(), d, None, &dir);
@@ -648,9 +594,9 @@ mod pruebas {
             otro => panic!("debía entregarse: {otro:?}"),
         };
         assert!(acuse.ok);
-        assert!(acuse.eventos.iter().any(|e| e.paso == "B Firma" && e.ok)); // Se verificó nuestra firma
+        assert!(acuse.eventos.iter().any(|e| e.paso == "B Firma" && e.ok));
         assert!(envio.pasos.iter().all(|e| e.ok));
-        assert_eq!(archivos_en(&dir), 0); // Nuestro paquete ya no está
+        assert_eq!(archivos_en(&dir), 0);
         servidor.detener();
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(dir_receptor);
@@ -661,11 +607,11 @@ mod pruebas {
         let dir = carpeta();
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("paquete-viejo.tsubaki"), b"a medias").unwrap();
-        limpiar_viejos(&dir, Duration::from_secs(3600)); // Es de hace un momento: se respeta
+        limpiar_viejos(&dir, Duration::from_secs(3600));
         assert_eq!(archivos_en(&dir), 1);
-        limpiar_viejos(&dir, Duration::ZERO); // Ya pasó más que la edad pedida: se borra
+        limpiar_viejos(&dir, Duration::ZERO);
         assert_eq!(archivos_en(&dir), 0);
-        limpiar_viejos(&carpeta(), Duration::ZERO); // Una carpeta que no existe no truena
+        limpiar_viejos(&carpeta(), Duration::ZERO);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

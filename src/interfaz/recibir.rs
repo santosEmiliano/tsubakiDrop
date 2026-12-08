@@ -1,31 +1,27 @@
-//! Pantalla Recibir: La camelia a la izquierda y, a la derecha, lo que pasa con cada envío
-//! (la solicitud, las validaciones paso por paso y cómo terminó).
-//!
-//! Los avisos del hilo se guardan en una cola y se sueltan con pausa: `procesar` termina en
-//! menos de un segundo y, sin la pausa, no se alcanzaría a ver cada pétalo.
+// [Tsubaki-FYZPSP]
 
-use super::bitacora::Linea; // Una fila de la bitácora
-use super::camelia::{self, Camelia, Petalo}; // La flor y sus estados
-use super::enviar::tamano_legible; // "18.4 MB", la misma función que usa Enviar
-use super::identidad::EstadoIdentidad; // Las llaves que carga la pantalla Llaves
-use super::confianza::Confiable; // Un emisor aprobado
-use super::receptor::{self, Aviso, Escenario, Orden, Receptor}; // El hilo del receptor
-use super::{piezas, tema}; // Piezas compartidas y colores
+use super::bitacora::Linea;
+use super::camelia::{self, Camelia, Petalo};
+use super::enviar::tamano_legible;
+use super::identidad::EstadoIdentidad;
+use super::confianza::Confiable;
+use super::receptor::{self, Aviso, Escenario, Orden, Receptor};
+use super::{piezas, tema};
 use eframe::egui::{self, vec2, Color32, CornerRadius, Frame, Margin, RichText, Sense, Stroke};
-use std::collections::VecDeque; // Cola: Se mete por atrás y se saca por adelante
-use std::path::PathBuf; // Ruta del archivo recibido
-use std::time::Duration; // Para pedir el siguiente cuadro más tarde
-use tsubakidrop::cripto::rsa_llaves::Identidad; // Para darle al hilo su copia de las llaves
-use tsubakidrop::evento::{Avance, Evento, PASOS_RECEPTOR}; // Los avisos de procesar y los 7 pasos
-use tsubakidrop::red::PUERTO_SERVIDOR; // 7878, el puerto del contrato
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::time::Duration;
+use tsubakidrop::cripto::rsa_llaves::Identidad;
+use tsubakidrop::evento::{Avance, Evento, PASOS_RECEPTOR};
+use tsubakidrop::red::PUERTO_SERVIDOR;
 
-/// Tiempo mínimo entre un pétalo y el siguiente, en segundos.
+// [Tsubaki-3SFGEH]
 const PAUSA: f64 = 0.6;
 
-/// Cuánto se espera después de un fallo antes de mostrar el aviso (lo que tarda en caer la flor).
+// [Tsubaki-DZ7BZZ]
 const PAUSA_FALLO: f64 = 1.7;
 
-/// Nombre de cada paso en la lista, en el mismo orden que PASOS_RECEPTOR.
+// [Tsubaki-GJTE5G]
 const NOMBRES: [&str; 7] = [
     "Anti-repetición",
     "Firma del emisor",
@@ -36,71 +32,70 @@ const NOMBRES: [&str; 7] = [
     "SHA-384 del mensaje original",
 ];
 
-/// En qué va la pantalla.
+// [Tsubaki-5GHUT2]
 enum Estado {
-    Reposo, // Esperando envíos
-    Armando, // La demo está armando el paquete
-    Registro { huella: String }, // Un emisor pide que confíen en su llave
-    Solicitud { ip: String, huella: String, tamano: u64 }, // «¿Aceptar envío?»
-    Validando { ip: String, tamano: u64 }, // Corren las validaciones
-    Listo { ruta: Option<PathBuf>, pasos: usize }, // Pasó todo y quedó guardado
-    Fallo { clave: String, detalle: String }, // Falló un paso y se borró todo
-    // Un emisor se empareja. `confirmar` es true cuando ya tecleó el código y toca decidir
+    Reposo,
+    Armando,
+    Registro { huella: String },
+    Solicitud { ip: String, huella: String, tamano: u64 },
+    Validando { ip: String, tamano: u64 },
+    Listo { ruta: Option<PathBuf>, pasos: usize },
+    Fallo { clave: String, detalle: String },
     Emparejando { ip: String, huella: String, codigo: String, confirmar: bool },
-    Emparejado { huella: String }, // Su llave quedó aprobada
+    Emparejado { huella: String },
 }
 
-/// Cómo va un paso en la lista de la derecha.
-#[derive(Clone, Copy, PartialEq, Debug)] // Se copia como un número, se compara con == y se imprime en las pruebas
+// [Tsubaki-E2MMSD]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Fila {
-    Omitido, // A y B con el modo defensa apagado
-    EnEspera, // Todavía no le toca
-    EnCurso, // Le toca ahora
-    Paso, // Salió bien
-    Fallo, // Aquí falló
-    SinSenal, // Venía después del que falló: Ya no corrió
+    Omitido,
+    EnEspera,
+    EnCurso,
+    Paso,
+    Fallo,
+    SinSenal,
 }
 
-/// Lo que pidió la persona en este cuadro. Se aplica al final, cuando ya no se está leyendo la pantalla.
+// [Tsubaki-ZSV9NS]
 enum Accion {
-    Defensa(bool), // Movió el interruptor
-    Escenario(Escenario), // Eligió un chip de la demo
-    Simular, // "Simular envío entrante"
-    Registro(bool), // Aprobó o rechazó el registro
-    Responder(bool), // Aceptó o rechazó el envío
-    Emparejamiento(bool), // El código coincide o no
-    Terminar, // "Listo": De vuelta al reposo
-    Servidor(bool), // "Encender servidor" o "Apagar servidor"
+    Defensa(bool),
+    Escenario(Escenario),
+    Simular,
+    Registro(bool),
+    Responder(bool),
+    Emparejamiento(bool),
+    Terminar,
+    Servidor(bool),
 }
 
-/// Lo que la pantalla Recibir recuerda entre un cuadro y el siguiente.
+// [Tsubaki-VADA4V]
 pub struct PantallaRecibir {
-    receptor: Option<Receptor>, // El hilo, None hasta que Llaves termine de cargar la identidad
-    camelia: Camelia, // La flor y el escudo
-    estado: Estado, // En qué va
-    defensa: bool, // Si el modo defensa está encendido
-    escenario: Escenario, // El chip elegido en el panel de la demo
-    cola: VecDeque<Aviso>, // Avisos que llegaron y todavía no se muestran
-    siguiente: f64, // Antes de este segundo no se suelta el siguiente paso
-    filas: [Fila; 7], // Cómo va cada paso
-    fallo: Option<(String, String)>, // Clave y detalle del paso que falló, mientras cae la flor
-    caer_en: Option<f64>, // Segundo en que la flor empieza a caer
-    bytes: Option<(u64, u64)>, // Avance en bytes del paso que lee el contenido
-    error: Option<String>, // Un error fuera de las validaciones (disco, la demo)
-    servidor: Option<String>, // Dónde escucha el servidor, None si está apagado
-    equipo: String, // Nombre con el que este equipo se anuncia en la red
-    pub bitacora: Vec<Linea>, // Cada paso de cada envío, la lee la pantalla Bitácora
-    pub confianza: Vec<Confiable>, // Emisores aprobados, los muestra la pantalla Llaves
+    receptor: Option<Receptor>,
+    camelia: Camelia,
+    estado: Estado,
+    defensa: bool,
+    escenario: Escenario,
+    cola: VecDeque<Aviso>,
+    siguiente: f64,
+    filas: [Fila; 7],
+    fallo: Option<(String, String)>,
+    caer_en: Option<f64>,
+    bytes: Option<(u64, u64)>,
+    error: Option<String>,
+    servidor: Option<String>,
+    equipo: String,
+    pub bitacora: Vec<Linea>,
+    pub confianza: Vec<Confiable>,
 }
 
-// Default a mano: Camelia no tiene Default, se crea con nueva()
 impl Default for PantallaRecibir {
+    // [Tsubaki-LX3WB4]
     fn default() -> Self {
         Self {
             receptor: None,
-            camelia: Camelia::nueva(), // Flor completa y escudo cerrado
+            camelia: Camelia::nueva(),
             estado: Estado::Reposo,
-            defensa: true, // El hilo también arranca con el modo encendido
+            defensa: true,
             escenario: Escenario::SinAlteracion,
             cola: VecDeque::new(),
             siguiente: 0.0,
@@ -112,37 +107,33 @@ impl Default for PantallaRecibir {
             servidor: None,
             equipo: String::new(),
             bitacora: Vec::new(),
-            confianza: Vec::new(), // Llega del hilo en cuanto arranca
+            confianza: Vec::new(),
         }
     }
 }
 
 impl PantallaRecibir {
-    /// Se llama en cada cuadro, se vea o no la pantalla: Arranca el hilo y suelta los avisos.
+    // [Tsubaki-DPXDEF]
     pub fn revisar(&mut self, ctx: &egui::Context, identidad: &EstadoIdentidad, equipo: &str) {
-        // El hilo arranca en cuanto Llaves termina de cargar la identidad, para usar la misma huella
         if self.receptor.is_none() {
             if let EstadoIdentidad::Lista { identidad, .. } = identidad {
-                // El hilo necesita sus propias llaves, RsaPrivateKey sí se puede clonar
                 let copia = Identidad { privada: identidad.privada.clone(), publica: identidad.publica.clone() };
                 let (datos, recibidos) = receptor::carpetas();
                 self.receptor = Some(Receptor::iniciar(copia, datos, recibidos, ctx.clone()));
                 self.equipo = equipo.to_string();
-                self.ordenar(self.encender()); // El servidor arranca encendido, como en el diseño
+                self.ordenar(self.encender());
             }
         }
         if let Some(r) = &self.receptor {
             for aviso in r.avisos() {
-                // La bitácora anota cada paso con la hora en que llegó, no con la de la pausa de la pantalla
                 if let Aviso::Avance(Avance::Paso(evento)) = &aviso {
                     self.bitacora.push(Linea::del_receptor(evento));
                 }
-                self.cola.push_back(aviso); // Lo nuevo se forma al final de la cola
+                self.cola.push_back(aviso);
             }
         }
 
-        let ahora = ctx.input(|i| i.time); // Segundos desde que se abrió la app
-        // La flor cae medio segundo después de marchitarse el pétalo
+        let ahora = ctx.input(|i| i.time);
         if let Some(t) = self.caer_en {
             if ahora >= t {
                 self.camelia.caer(ahora);
@@ -152,11 +143,10 @@ impl PantallaRecibir {
             }
         }
 
-        // pop_front saca el primero de la cola. Un paso o el final esperan su turno
         while let Some(aviso) = self.cola.pop_front() {
             let espera = matches!(aviso, Aviso::Avance(Avance::Paso(_)) | Aviso::Terminado { .. });
             if espera && ahora < self.siguiente {
-                self.cola.push_front(aviso); // Todavía no: Regresa a su lugar
+                self.cola.push_front(aviso);
                 ctx.request_repaint_after(Duration::from_secs_f64(self.siguiente - ahora));
                 break;
             }
@@ -164,19 +154,17 @@ impl PantallaRecibir {
         }
     }
 
-    // Cambia la pantalla según un aviso del hilo
+    // [Tsubaki-3ZRNU3]
     fn aplicar(&mut self, aviso: Aviso, ahora: f64) {
         match aviso {
             Aviso::Listo => {}
             Aviso::Confianza(lista) => self.confianza = lista,
             Aviso::Servidor(direccion) => {
-                // Solo si cambió de encendido a apagado (o al revés) arrancan las animaciones
                 if direccion.is_some() != self.servidor.is_some() {
                     self.camelia.senal(direccion.is_some(), ahora);
                 }
                 self.servidor = direccion;
             }
-            // Por la red puede llegar algo mientras se ve el final del envío anterior: Primero se levanta la flor
             Aviso::RegistroPendiente { huella } => {
                 self.reposo(ahora);
                 self.estado = Estado::Registro { huella };
@@ -189,10 +177,9 @@ impl PantallaRecibir {
             Aviso::Avance(Avance::Paso(evento)) => self.paso(evento, ahora),
             Aviso::Terminado { acuse, ruta } => {
                 if acuse.ok {
-                    let pasos = self.filas.iter().filter(|f| **f == Fila::Paso).count(); // 5 o 7, según el modo
+                    let pasos = self.filas.iter().filter(|f| **f == Fila::Paso).count();
                     self.estado = Estado::Listo { ruta, pasos };
                 } else {
-                    // take() saca el valor y deja None, siempre llega antes el aviso del paso que falló
                     let (clave, detalle) = self.fallo.take().unwrap_or_else(|| (acuse.paso_fallido.unwrap_or_default(), String::new()));
                     self.estado = Estado::Fallo { clave, detalle };
                 }
@@ -217,9 +204,8 @@ impl PantallaRecibir {
         }
     }
 
-    // Un paso terminó: Llena su pétalo y late el siguiente, o lo marchita y deja caer la flor
+    // [Tsubaki-2TTYUA]
     fn paso(&mut self, evento: Evento, ahora: f64) {
-        // position da el índice del paso en la lista, o None si no es uno de los 7 (el formato)
         let indice = PASOS_RECEPTOR.iter().position(|p| *p == evento.paso);
         if evento.ok {
             if let Some(i) = indice {
@@ -237,20 +223,19 @@ impl PantallaRecibir {
             Some(i) => {
                 self.filas[i] = Fila::Fallo;
                 self.camelia.petalo(i, Petalo::Marchito, ahora);
-                // iter_mut().skip(n) recorre, pudiendo modificar, los que vienen después del que falló
                 for fila in self.filas.iter_mut().skip(i + 1) {
                     *fila = Fila::SinSenal;
                 }
-                self.caer_en = Some(ahora + 0.5); // Primero se ve el pétalo marchito, luego cae
+                self.caer_en = Some(ahora + 0.5);
             }
-            None => self.camelia.caer(ahora), // Falló antes de los pasos: Cae de una vez
+            None => self.camelia.caer(ahora),
         }
-        let clave = evento.paso.split_whitespace().next().unwrap_or("").to_string(); // "9 Blake2" → "9"
+        let clave = evento.paso.split_whitespace().next().unwrap_or("").to_string();
         self.fallo = Some((clave, evento.detalle));
         self.siguiente = ahora + PAUSA_FALLO;
     }
 
-    // De vuelta a esperar envíos: La flor se levanta y se llena otra vez
+    // [Tsubaki-LRHRXY]
     fn reposo(&mut self, ahora: f64) {
         self.estado = Estado::Reposo;
         self.camelia.levantar();
@@ -262,12 +247,12 @@ impl PantallaRecibir {
         self.bytes = None;
     }
 
-    // En reposo todos los pétalos van llenos, menos A y B si el modo defensa está apagado
+    // [Tsubaki-XNHQXD]
     fn petalo_en_reposo(&self, i: usize) -> Petalo {
         if i < 2 && !self.defensa { Petalo::Dormido } else { Petalo::Lleno }
     }
 
-    // La persona aceptó el envío: Todo en espera y late el primer paso que corre
+    // [Tsubaki-Z92E7U]
     fn aceptar(&mut self, ip: String, tamano: u64, ahora: f64) {
         self.ordenar(Orden::Responder(true));
         for i in 0..self.filas.len() {
@@ -275,40 +260,39 @@ impl PantallaRecibir {
             self.filas[i] = if omitido { Fila::Omitido } else { Fila::EnEspera };
             self.camelia.petalo(i, if omitido { Petalo::Dormido } else { Petalo::Vacio }, ahora);
         }
-        let primero = if self.defensa { 0 } else { 2 }; // Sin modo defensa se empieza en el 9
+        let primero = if self.defensa { 0 } else { 2 };
         self.filas[primero] = Fila::EnCurso;
         self.camelia.petalo(primero, Petalo::EnCurso, ahora);
-        self.siguiente = ahora + PAUSA; // El primer pétalo late al menos una pausa
+        self.siguiente = ahora + PAUSA;
         self.bytes = None;
         self.error = None;
         self.estado = Estado::Validando { ip, tamano };
     }
 
-    // La orden de encender: En todas las tarjetas de red (0.0.0.0), en el puerto del contrato, y anunciándose
+    // [Tsubaki-R3TEDX]
     fn encender(&self) -> Orden {
         Orden::Encender { direccion: format!("0.0.0.0:{PUERTO_SERVIDOR}"), anuncio: Some(self.equipo.clone()) }
     }
 
-    // Manda una orden al hilo, si ya existe
+    // [Tsubaki-WBRQ6Q]
     fn ordenar(&self, orden: Orden) {
         if let Some(r) = &self.receptor {
             r.ordenar(orden);
         }
     }
 
-    /// Quita a un emisor de la lista de confianza (lo pide la pantalla Llaves).
-    /// La lista que se ve se actualiza cuando el hilo avisa cómo quedó.
+    // [Tsubaki-E5Z4PZ]
     pub fn quitar_confianza(&self, huella: String) {
         self.ordenar(Orden::Quitar { huella });
     }
 
-    // Aplica lo que pidió la persona en este cuadro
+    // [Tsubaki-B2BD2B]
     fn hacer(&mut self, accion: Accion, ahora: f64) {
         match accion {
             Accion::Defensa(encendido) => {
                 self.defensa = encendido;
                 self.ordenar(Orden::ModoDefensa(encendido));
-                self.camelia.escudo(encendido, ahora); // Los anillos se traban o se sueltan
+                self.camelia.escudo(encendido, ahora);
                 for i in 0..2 {
                     self.camelia.petalo(i, self.petalo_en_reposo(i), ahora);
                 }
@@ -321,21 +305,20 @@ impl PantallaRecibir {
             }
             Accion::Registro(aprobar) => {
                 self.ordenar(Orden::Registro { aprobar });
-                self.estado = Estado::Armando; // Después del registro, la demo arma el envío
+                self.estado = Estado::Armando;
             }
             Accion::Responder(true) => {
-                // Los datos de la solicitud se sacan del estado, mem::replace deja Reposo en su lugar
                 if let Estado::Solicitud { ip, tamano, .. } = std::mem::replace(&mut self.estado, Estado::Reposo) {
                     self.aceptar(ip, tamano, ahora);
                 }
             }
             Accion::Responder(false) => {
-                self.ordenar(Orden::Responder(false)); // El hilo lo borra sin abrirlo
+                self.ordenar(Orden::Responder(false));
                 self.reposo(ahora);
             }
             Accion::Emparejamiento(aprobar) => {
                 self.ordenar(Orden::Emparejamiento { aprobar });
-                self.reposo(ahora); // Si se aprobó, el hilo avisa Emparejado enseguida
+                self.reposo(ahora);
             }
             Accion::Terminar => self.reposo(ahora),
             Accion::Servidor(true) => self.ordenar(self.encender()),
@@ -344,16 +327,15 @@ impl PantallaRecibir {
     }
 }
 
-/// Dibuja la pantalla: La flor a la izquierda y el panel a la derecha.
+// [Tsubaki-SGVVWZ]
 pub fn mostrar(ui: &mut egui::Ui, pantalla: &mut PantallaRecibir, equipo: &str, identidad: &EstadoIdentidad) {
     let ahora = ui.input(|i| i.time);
     let mut accion = None;
-    // Dos columnas iguales, como el paso Elegir de Enviar
     ui.columns(2, |col| {
         col[0].vertical_centered(|ui| {
-            let lado = ui.available_width().min(500.0); // La flor llena su columna, hasta 500
+            let lado = ui.available_width().min(500.0);
             if pantalla.camelia.dibujar(ui, lado) {
-                ui.ctx().request_repaint(); // Algo se mueve: Hace falta el siguiente cuadro
+                ui.ctx().request_repaint();
             }
         });
         let ui = &mut col[1];
@@ -365,17 +347,14 @@ pub fn mostrar(ui: &mut egui::Ui, pantalla: &mut PantallaRecibir, equipo: &str, 
     }
 }
 
-// El panel de la derecha. Regresa lo que haya pedido la persona
+// [Tsubaki-6P5BAZ]
 fn panel(ui: &mut egui::Ui, p: &PantallaRecibir, equipo: &str, identidad: &EstadoIdentidad) -> Option<Accion> {
     let mut accion = None;
-    // Arriba del título: Un punto dorado (encendido) o gris (apagado) y dónde escucha el servidor.
-    // Quieto a propósito: La animación del servidor la cuenta la flor
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
         let color = if p.servidor.is_some() { tema::DORADO } else { tema::TEXTO_SUAVE };
         ui.painter().circle_filled(rect.center(), 4.0, color);
         let texto = match &p.servidor {
-            // rsplit(':') corta desde la derecha: Lo primero que sale es el puerto
             Some(d) => format!("En la red, puerto {}", d.rsplit(':').next().unwrap_or("")),
             None => "Servidor apagado".to_string(),
         };
@@ -384,13 +363,11 @@ fn panel(ui: &mut egui::Ui, p: &PantallaRecibir, equipo: &str, identidad: &Estad
     let (titulo, descripcion) = textos(&p.estado, equipo, p.servidor.is_some());
     piezas::encabezado(ui, &titulo, &descripcion);
     if let Some(e) = &p.error {
-        // Los mensajes llegan en minúscula (del hilo, del servidor o de Windows): Se pone mayúscula a la primera letra
         let mut letras = e.chars();
         let mensaje: String = letras.next().map(|c| c.to_uppercase().chain(letras).collect()).unwrap_or_default();
         ui.label(RichText::new(format!("Algo falló: {mensaje}")).color(tema::ROSA));
     }
 
-    // Sin llaves todavía no hay receptor
     if p.receptor.is_none() {
         match identidad {
             EstadoIdentidad::Error(e) => {
@@ -398,7 +375,7 @@ fn panel(ui: &mut egui::Ui, p: &PantallaRecibir, equipo: &str, identidad: &Estad
             }
             _ => {
                 ui.horizontal(|ui| {
-                    ui.spinner(); // Ruedita, como en Llaves
+                    ui.spinner();
                     ui.label(RichText::new("Preparando tus llaves…").color(tema::TEXTO_MEDIO));
                 });
             }
@@ -449,7 +426,7 @@ fn panel(ui: &mut egui::Ui, p: &PantallaRecibir, equipo: &str, identidad: &Estad
         Estado::Emparejando { huella, codigo, confirmar, .. } => {
             piezas::tarjeta(ui, |ui| {
                 piezas::rotulo(ui, "Código de emparejamiento");
-                ui.label(tema::mono(en_dos_grupos(codigo), 38.0).color(tema::TEXTO)); // Grande: Se compara a ojo
+                ui.label(tema::mono(en_dos_grupos(codigo), 38.0).color(tema::TEXTO));
                 ui.label(RichText::new("Díctaselo a quien te envía y confirma cuando te diga que coincide.").size(13.0).color(tema::TEXTO_MEDIO));
                 ui.add_space(8.0);
                 piezas::rotulo(ui, "Huella de su llave pública");
@@ -466,7 +443,6 @@ fn panel(ui: &mut egui::Ui, p: &PantallaRecibir, equipo: &str, identidad: &Estad
                     } else {
                         ui.spinner();
                         ui.label(RichText::new("Esperando a que teclee el código…").color(tema::TEXTO_MEDIO));
-                        // Si nunca lo teclea bien, esto cierra la tarjeta
                         if piezas::boton_contorno(ui, "Cerrar").clicked() {
                             accion = Some(Accion::Terminar);
                         }
@@ -487,7 +463,6 @@ fn panel(ui: &mut egui::Ui, p: &PantallaRecibir, equipo: &str, identidad: &Estad
         Estado::Validando { .. } | Estado::Listo { .. } | Estado::Fallo { .. } => {
             piezas::tarjeta(ui, |ui| {
                 lista_pasos(ui, &p.filas);
-                // La barra solo mientras corre, con los bytes del paso que lee el contenido
                 if let (Estado::Validando { .. }, Some((hechos, total))) = (&p.estado, p.bytes) {
                     ui.add_space(6.0);
                     let avance = if total == 0 { 0.0 } else { hechos as f32 / total as f32 };
@@ -504,7 +479,6 @@ fn panel(ui: &mut egui::Ui, p: &PantallaRecibir, equipo: &str, identidad: &Estad
     }
     ui.add_space(10.0);
 
-    // El interruptor solo se mueve en reposo: A media validación cambiaría las reglas
     let activo = matches!(p.estado, Estado::Reposo);
     ui.horizontal(|ui| {
         if interruptor(ui, p.defensa, activo).clicked() {
@@ -519,7 +493,6 @@ fn panel(ui: &mut egui::Ui, p: &PantallaRecibir, equipo: &str, identidad: &Estad
             };
             ui.label(RichText::new(texto).size(12.5).color(tema::TEXTO_MEDIO));
         });
-        // El botón del servidor va pegado a la derecha, solo en reposo, como en el diseño
         if activo {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let encendido = p.servidor.is_some();
@@ -529,7 +502,6 @@ fn panel(ui: &mut egui::Ui, p: &PantallaRecibir, equipo: &str, identidad: &Estad
             });
         }
     });
-    // Los chips de los pasos que se revisan: A y B desaparecen con el modo apagado
     ui.horizontal(|ui| {
         for paso in PASOS_RECEPTOR {
             let clave = paso.split_whitespace().next().unwrap_or("");
@@ -549,7 +521,7 @@ fn panel(ui: &mut egui::Ui, p: &PantallaRecibir, equipo: &str, identidad: &Estad
     accion
 }
 
-// Título y descripción de cada estado
+// [Tsubaki-ZN5EKE]
 fn textos(estado: &Estado, equipo: &str, encendido: bool) -> (String, String) {
     match estado {
         Estado::Reposo | Estado::Armando if encendido => (
@@ -592,7 +564,7 @@ fn textos(estado: &Estado, equipo: &str, encendido: bool) -> (String, String) {
     }
 }
 
-// "482913" → "482 913", más fácil de dictar. get(..3) regresa None en vez de tronar si el texto es corto
+// [Tsubaki-KUT53J]
 fn en_dos_grupos(codigo: &str) -> String {
     match (codigo.get(..3), codigo.get(3..)) {
         (Some(primero), Some(segundo)) => format!("{primero} {segundo}"),
@@ -600,14 +572,14 @@ fn en_dos_grupos(codigo: &str) -> String {
     }
 }
 
-// La huella que declara el emisor, con el aviso de que todavía no se comprueba
+// [Tsubaki-QX2FPU]
 fn huella_sin_verificar(ui: &mut egui::Ui, huella: &str) {
     piezas::rotulo(ui, "Huella de su llave pública");
     ui.label(tema::mono(huella, 14.0).color(tema::TEXTO));
     ui.add_space(4.0);
     Frame::new()
-        .fill(Color32::from_rgba_unmultiplied(0xe2, 0xb5, 0x4d, 20)) // Dorado casi transparente
-        .stroke(Stroke::new(1.0, tema::DORADO.gamma_multiply(0.45))) // gamma_multiply lo vuelve más tenue
+        .fill(Color32::from_rgba_unmultiplied(0xe2, 0xb5, 0x4d, 20))
+        .stroke(Stroke::new(1.0, tema::DORADO.gamma_multiply(0.45)))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(14, 12))
         .show(ui, |ui| {
@@ -617,15 +589,14 @@ fn huella_sin_verificar(ui: &mut egui::Ui, huella: &str) {
     ui.add_space(6.0);
 }
 
-// Las siete filas: Punto, clave, nombre y cómo va
+// [Tsubaki-BSZ52C]
 fn lista_pasos(ui: &mut egui::Ui, filas: &[Fila; 7]) {
     for (i, fila) in filas.iter().enumerate() {
         if i > 0 {
-            ui.separator(); // Línea entre fila y fila
+            ui.separator();
         }
         let clave = PASOS_RECEPTOR[i].split_whitespace().next().unwrap_or("");
-        let es_hash = i == 2 || i == 4 || i == 6; // 9, 11 y 13 comparan un hash
-        // (texto, color del texto, color del punto, color del nombre, color de la clave)
+        let es_hash = i == 2 || i == 4 || i == 6;
         let (estado, color, punto, nombre, color_clave) = match fila {
             Fila::Omitido => ("omitido", tema::TEXTO_SUAVE, tema::REJILLA, tema::TEXTO_SUAVE, tema::TEXTO_SUAVE),
             Fila::EnEspera => ("en espera", tema::TEXTO_SUAVE, tema::REJILLA, tema::TEXTO, tema::DORADO),
@@ -635,9 +606,9 @@ fn lista_pasos(ui: &mut egui::Ui, filas: &[Fila; 7]) {
             Fila::SinSenal => ("sin señal", tema::TEXTO_SUAVE, tema::REJILLA, tema::TEXTO_SUAVE, tema::DORADO),
         };
         ui.horizontal(|ui| {
-            let (rect, _) = ui.allocate_exact_size(vec2(9.0, 9.0), Sense::hover()); // Lugar para el punto
+            let (rect, _) = ui.allocate_exact_size(vec2(9.0, 9.0), Sense::hover());
             ui.painter().circle_filled(rect.center(), 4.5, punto);
-            ui.add_sized([26.0, 18.0], egui::Label::new(tema::mono(clave, 13.0).color(color_clave))); // Ancho fijo: Alinea los nombres
+            ui.add_sized([26.0, 18.0], egui::Label::new(tema::mono(clave, 13.0).color(color_clave)));
             ui.label(RichText::new(NOMBRES[i]).size(14.0).color(nombre));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(RichText::new(estado).size(13.0).color(color));
@@ -646,22 +617,20 @@ fn lista_pasos(ui: &mut egui::Ui, filas: &[Fila; 7]) {
     }
 }
 
-// Abre la carpeta con el archivo marcado. `let _` = si no se pudo abrir, no pasa nada grave
-// `#[cfg(windows)]` = esta versión solo se compila en Windows, como un #ifdef de C++
+// [Tsubaki-T66Z4Z]
 #[cfg(windows)]
 fn mostrar_en_carpeta(ruta: &std::path::Path) {
-    use std::os::windows::process::CommandExt; // Da acceso a raw_arg
-    // raw_arg pasa el texto tal cual: Explorer necesita las comillas solo alrededor de la ruta. Con arg, si la
-    // ruta tenía espacios se encerraba todo (también /select,) y Explorer abría otra carpeta
+    use std::os::windows::process::CommandExt;
     let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", ruta.display())).spawn();
 }
 
+// [Tsubaki-JPGPDQ]
 #[cfg(not(windows))]
 fn mostrar_en_carpeta(ruta: &std::path::Path) {
-    let _ = std::process::Command::new("open").arg("-R").arg(ruta).spawn(); // -R = mostrarlo en Finder
+    let _ = std::process::Command::new("open").arg("-R").arg(ruta).spawn();
 }
 
-// Lo que va debajo de la lista según cómo terminó. Regresa lo que pidió la persona
+// [Tsubaki-P2EEGL]
 fn final_del_envio(ui: &mut egui::Ui, estado: &Estado) -> Option<Accion> {
     let mut accion = None;
     match estado {
@@ -700,12 +669,12 @@ fn final_del_envio(ui: &mut egui::Ui, estado: &Estado) -> Option<Accion> {
     accion
 }
 
-/// El interruptor del modo defensa: Una pastilla que se pone roja y una perilla que se desliza.
+// [Tsubaki-C54KM2]
 fn interruptor(ui: &mut egui::Ui, encendido: bool, activo: bool) -> egui::Response {
-    let sentido = if activo { Sense::click() } else { Sense::hover() }; // Apagado no responde al clic
+    let sentido = if activo { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(vec2(46.0, 26.0), sentido);
-    let t = ui.ctx().animate_bool(resp.id, encendido); // Va de 0 a 1 en un instante: La perilla se desliza
-    let tenue = if activo { 1.0 } else { 0.55 }; // Más tenue cuando no se puede mover
+    let t = ui.ctx().animate_bool(resp.id, encendido);
+    let tenue = if activo { 1.0 } else { 0.55 };
     let fondo = camelia::mezcla(tema::REJILLA, tema::ROJO, t).gamma_multiply(tenue);
     ui.painter().rect_filled(rect, CornerRadius::same(13), fondo);
     let perilla = egui::pos2(rect.left() + 13.0 + 20.0 * t, rect.center().y);
@@ -717,7 +686,7 @@ fn interruptor(ui: &mut egui::Ui, encendido: bool, activo: bool) -> egui::Respon
     }
 }
 
-// Un chip con la clave de un paso, los del modo defensa van con orilla roja
+// [Tsubaki-84DZRA]
 fn chip_paso(ui: &mut egui::Ui, clave: &str, es_defensa: bool) {
     let (orilla, color) = if es_defensa { (tema::ROJO, tema::ROSA) } else { (tema::REJILLA, tema::TEXTO_SUAVE) };
     Frame::new()
@@ -729,7 +698,7 @@ fn chip_paso(ui: &mut egui::Ui, clave: &str, es_defensa: bool) {
         });
 }
 
-// El panel de la demo: Qué altera el atacante y el botón para simular un envío
+// [Tsubaki-EE2GZJ]
 fn panel_demo(ui: &mut egui::Ui, elegido: Escenario) -> Option<Accion> {
     let mut accion = None;
     Frame::new()
@@ -738,11 +707,9 @@ fn panel_demo(ui: &mut egui::Ui, elegido: Escenario) -> Option<Accion> {
         .inner_margin(Margin::symmetric(18, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            // CollapsingHeader se abre y se cierra con la flechita, egui recuerda si está abierto
             egui::CollapsingHeader::new(tema::fuerte("Solo para la demo: Qué altera el atacante", 14.0).color(tema::TEXTO))
                 .default_open(true)
                 .show(ui, |ui| {
-                    // horizontal_wrapped baja los chips de renglón si no caben
                     ui.horizontal_wrapped(|ui| {
                         for escenario in Escenario::TODOS {
                             let on = escenario == elegido;
@@ -764,6 +731,6 @@ fn panel_demo(ui: &mut egui::Ui, elegido: Escenario) -> Option<Accion> {
     accion
 }
 
-#[cfg(test)] // Las pruebas solo se compilan al correr cargo test
-#[path = "../pruebas/interfaz_recibir.rs"] // Viven en src/pruebas, como las demás
+#[cfg(test)]
+#[path = "../pruebas/interfaz_recibir.rs"]
 mod pruebas;

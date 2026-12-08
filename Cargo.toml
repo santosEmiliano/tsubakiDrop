@@ -5,8 +5,6 @@ edition = "2021"
 description = "Envío cifrado de archivos entre equipos de la red local"
 
 [dependencies]
-# Criptografía. Estas versiones van juntas: no subir una sola sin las demás.
-# La opción "zeroize" hace que Camellia y GCM borren sus copias internas de la llave al terminar
 camellia = { version = "0.1", features = ["zeroize"] }
 aes-gcm = { version = "0.10", features = ["zeroize"] }
 rsa = { version = "0.9", features = ["sha2"] }
@@ -14,28 +12,22 @@ sha2 = "0.10"
 blake2 = "0.10"
 rand = "0.8"
 subtle = "2"
-zeroize = "1" # Borra con ceros la llave de Camellia de la memoria cuando ya no se usa
-# Datos
+zeroize = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
 hex = "0.4"
 uuid = { version = "1", features = ["v4"] }
 chrono = "0.4"
-# Red
 tiny_http = "0.12"
 ureq = "2"
-# Archivos
-fs4 = { version = "1", default-features = false } # Solo para preguntar cuánto espacio libre hay en el disco
-# Ventana gráfica (solo la usa src/main.rs; la librería no sabe que existe)
+fs4 = { version = "1", default-features = false }
 eframe = "0.38"
-rfd = "0.18" # Diálogo de Windows para elegir el archivo a enviar (solo lo usa la ventana)
+rfd = "0.18"
 
 [dev-dependencies]
-# Solo para las pruebas: GCM hecho a mano para comparar.
 ctr = "0.9"
 ghash = "0.5"
 
-# Sin esto, generar llaves RSA y cifrar en modo debug es lentísimo.
 [profile.dev.package."*"]
 opt-level = 3

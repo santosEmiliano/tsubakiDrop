@@ -1,4 +1,4 @@
-//! La MAC del equipo elegido. Se busca en otro hilo porque ejecuta el comando `arp`.
+// [Tsubaki-U8E999]
 
 use eframe::egui;
 use std::net::Ipv4Addr;
@@ -7,34 +7,33 @@ use std::thread;
 use std::time::Duration;
 use tsubakidrop::red::mac::obtener_mac;
 
-// El equipo aparece en la tabla ARP hasta que se habla con él (lo hace el emparejamiento, al mismo
-// tiempo): Por eso se pregunta varias veces. 20 intentos de medio segundo son 10 segundos
+// [Tsubaki-G8Z8AN]
 const INTENTOS: u32 = 20;
+// [Tsubaki-ZKY3VG]
 const ESPERA: Duration = Duration::from_millis(500);
 
-/// En qué va la búsqueda.
+// [Tsubaki-5VNGV3]
 #[derive(Debug, PartialEq)]
 pub enum Estado {
     Buscando,
     Encontrada(String),
-    NoDisponible, // Por ejemplo, si el destino es este mismo equipo
+    NoDisponible,
 }
 
-/// La búsqueda de la MAC de un destino.
+// [Tsubaki-4UZD9Y]
 pub struct MacDestino {
-    pub ip: Ipv4Addr, // De quién es, para saber si hay que buscar otra
+    pub ip: Ipv4Addr,
     pub estado: Estado,
-    rx: Receiver<Option<String>>, // Por aquí contesta el hilo
+    rx: Receiver<Option<String>>,
 }
 
 impl MacDestino {
-    /// Empieza a buscar la MAC de esa IP.
+    // [Tsubaki-3NKW6T]
     pub fn buscar(ip: Ipv4Addr, ventana: egui::Context) -> Self {
         Self::buscar_con(ip, ventana, obtener_mac, ESPERA)
     }
 
-    // `leer` es la función que consulta la tabla ARP; las pruebas ponen una falsa
-    // `impl Fn(...)` = acepta cualquier función o closure con esa forma
+    // [Tsubaki-VVABMN]
     fn buscar_con(
         ip: Ipv4Addr,
         ventana: egui::Context,
@@ -51,19 +50,18 @@ impl MacDestino {
                 }
                 thread::sleep(espera);
             }
-            let _ = tx.send(mac); // Falla solo si ya se eligió otro equipo, y no importa
+            let _ = tx.send(mac);
             ventana.request_repaint();
         });
         Self { ip, estado: Estado::Buscando, rx }
     }
 
-    /// Recoge la respuesta si ya llegó, sin esperar.
+    // [Tsubaki-86LX7G]
     pub fn revisar(&mut self) {
         match self.rx.try_recv() {
             Ok(Some(mac)) => self.estado = Estado::Encontrada(mac),
             Ok(None) => self.estado = Estado::NoDisponible,
-            Err(TryRecvError::Empty) => {} // Sigue buscando
-            // El hilo terminó: Si no alcanzó a contestar, no hay MAC
+            Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
                 if self.estado == Estado::Buscando {
                     self.estado = Estado::NoDisponible;
@@ -72,7 +70,7 @@ impl MacDestino {
         }
     }
 
-    /// Lo que se muestra en la pantalla.
+    // [Tsubaki-HQANXS]
     pub fn texto(&self) -> &str {
         match &self.estado {
             Estado::Buscando => "Buscando…",
@@ -89,7 +87,6 @@ mod pruebas {
     use std::sync::Arc;
     use std::time::Instant;
 
-    // Llama a revisar hasta que deje de buscar (máximo 5 s)
     fn esperar(m: &mut MacDestino) {
         let limite = Instant::now() + Duration::from_secs(5);
         while m.estado == Estado::Buscando && Instant::now() < limite {
@@ -105,15 +102,13 @@ mod pruebas {
 
     #[test]
     fn vuelve_a_preguntar_hasta_que_el_equipo_aparece() {
-        // AtomicU32 = un contador que se puede cambiar desde otro hilo
         let veces = Arc::new(AtomicU32::new(0));
         let contador = Arc::clone(&veces);
-        // fetch_add suma 1 y devuelve el valor anterior: Las dos primeras veces no hay nada
         let mut m = buscar(move |_| (contador.fetch_add(1, Ordering::SeqCst) >= 2).then(|| "AA:BB:CC:DD:EE:FF".to_string()));
         assert_eq!(m.texto(), "Buscando…");
         esperar(&mut m);
         assert_eq!(m.texto(), "AA:BB:CC:DD:EE:FF");
-        assert_eq!(veces.load(Ordering::SeqCst), 3); // Al encontrarla deja de preguntar
+        assert_eq!(veces.load(Ordering::SeqCst), 3);
     }
 
     #[test]

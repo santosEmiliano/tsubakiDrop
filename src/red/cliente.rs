@@ -1,50 +1,44 @@
-//! Cliente HTTP del emisor, con proxy opcional para Burp.
+// [Tsubaki-Z7EN4T]
 
-use crate::acuse::Acuse; // La respuesta del receptor
-use crate::error::ErrorCanal; // El tipo de error de error.rs
-use crate::red::emparejamiento; // El compromiso y el código de 6 dígitos
-use base64::{engine::general_purpose::STANDARD, Engine}; // Base64 estándar; Engine da encode y decode
-use rand::{rngs::OsRng, RngCore}; // Números al azar del sistema operativo
-use crate::red::servidor::MAX_PAQUETE; // Lo más grande que acepta el receptor en un envío
-use crate::red::PUERTO_SERVIDOR; // El puerto 7878, el que se usa si el destino no trae uno
-use serde::Deserialize; // Para convertir el JSON que llega en un struct
-use std::fs::File; // Un archivo abierto
-use std::io::{self, Read}; // Read: el trait para leer bytes; io: errores de entrada/salida
-use std::net::{Ipv4Addr, SocketAddrV4}; // Una IP versión 4, y una IP junto con su puerto
-use std::path::Path; // Rutas de archivos
-use std::time::Duration; // Duration: un lapso de tiempo
+use crate::acuse::Acuse;
+use crate::error::ErrorCanal;
+use crate::red::emparejamiento;
+use base64::{engine::general_purpose::STANDARD, Engine};
+use rand::{rngs::OsRng, RngCore};
+use crate::red::servidor::MAX_PAQUETE;
+use crate::red::PUERTO_SERVIDOR;
+use serde::Deserialize;
+use std::fs::File;
+use std::io::{self, Read};
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::path::Path;
+use std::time::Duration;
 
-// Cuánto esperar a que un equipo conteste al conectar. Un equipo apagado o fuera de la red da error a los 5 s
+// [Tsubaki-HQGFAR]
 const TIEMPO_CONEXION: Duration = Duration::from_secs(5);
-// Cuánto esperar sin que llegue ni salga ni un byte. Es por inactividad, no por duración total: un archivo
-// grande puede tardar minutos, pero el receptor puede tardar hasta 60 s en contestar si acepta el envío
+// [Tsubaki-UKHSAT]
 const TIEMPO_INACTIVIDAD: Duration = Duration::from_secs(90);
-// Lo más grande que se acepta como respuesta de /llave-publica: una llave RSA de 3072 bits en PEM mide ~0.7 KiB
+// [Tsubaki-QH78TL]
 const MAX_RESPUESTA_LLAVE: u64 = 16 * 1024;
 
-// Lo más grande que acepta el receptor en POST /registro. Se revisa aquí también para dar un error claro
-// en lugar de mandar algo que el servidor va a rechazar con 413
+// [Tsubaki-SCSC3A]
 const MAX_PEM: usize = 16 * 1024;
 
-// Lo más grande que se acepta como acuse: uno normal mide unos pocos KiB (unas diez líneas de bitácora)
+// [Tsubaki-5J6ELL]
 const MAX_ACUSE: u64 = 64 * 1024;
 
-// Cada cuántos bytes enviados se avisa del avance: 1 MiB, como el servidor al recibir
+// [Tsubaki-6XRCS4]
 const PASO_AVANCE: u64 = 1024 * 1024;
 
-// Lo que contesta GET /llave-publica: {"pem": "...", "huella": "..."}
+// [Tsubaki-RF4S8D]
 #[derive(Deserialize)]
 struct RespuestaLlave {
     pem: String,
     huella: String,
 }
 
-/// Valida el destino que escribió la persona y lo convierte en una dirección segura de usar.
-/// Acepta "192.168.1.5" (usa el puerto 7878) o "192.168.1.5:9000". Solo IPv4, nunca nombres de equipo.
-// Todo lo que sea texto raro se rechaza aquí, antes de armar una URL o de llamar a un comando como arp
+// [Tsubaki-XQK8G6]
 pub fn validar_destino(destino: &str) -> Result<SocketAddrV4, ErrorCanal> {
-    // parse intenta convertir el texto a ese tipo y da Err si no tiene la forma exacta (sin espacios ni extras)
-    // Primero se prueba "IP:puerto"; si no, solo "IP" con el puerto por defecto
     let direccion = match destino.parse::<SocketAddrV4>() {
         Ok(direccion) => direccion,
         Err(_) => match destino.parse::<Ipv4Addr>() {
@@ -53,7 +47,6 @@ pub fn validar_destino(destino: &str) -> Result<SocketAddrV4, ErrorCanal> {
         },
     };
 
-    // Direcciones que son válidas como texto pero no son un equipo al que se pueda enviar
     let ip = direccion.ip();
     if direccion.port() == 0 || ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() {
         return Err(destino_invalido(destino));
@@ -61,15 +54,13 @@ pub fn validar_destino(destino: &str) -> Result<SocketAddrV4, ErrorCanal> {
     Ok(direccion)
 }
 
-// Arma la URL completa para una ruta, por ejemplo "http://192.168.1.5:7878/llave-publica"
-// Valida el destino primero, así que lo que llega a la URL ya es una IP con puerto y nada más
+// [Tsubaki-CF3YY7]
 fn url(destino: &str, ruta: &str) -> Result<String, ErrorCanal> {
     let direccion = validar_destino(destino)?;
     Ok(format!("http://{direccion}{ruta}"))
 }
 
-// Un paquete vacío o más grande de lo que acepta el receptor no vale la pena mandarlo. Se avisa antes de
-// empezar: si el receptor lo rechaza con el archivo a medias, el emisor vería un error de conexión confuso
+// [Tsubaki-V3FHFH]
 fn comprobar_tamano(tamano: u64) -> Result<(), ErrorCanal> {
     if tamano == 0 {
         return Err(ErrorCanal::Formato("el paquete a enviar está vacío".to_string()));
@@ -80,7 +71,7 @@ fn comprobar_tamano(tamano: u64) -> Result<(), ErrorCanal> {
     Ok(())
 }
 
-// Lo que quiere decir cada código de error del receptor, en palabras de una persona
+// [Tsubaki-FTU5HX]
 fn motivo_del_codigo(codigo: u16) -> String {
     match codigo {
         400 => "el receptor no pudo leer el envío (400)".to_string(),
@@ -92,13 +83,12 @@ fn motivo_del_codigo(codigo: u16) -> String {
     }
 }
 
-// Lee el cuerpo de una respuesta sin pasar de `maximo` bytes
-// take corta la lectura: un receptor malicioso no puede llenarnos la memoria con una respuesta enorme
+// [Tsubaki-8USJ5F]
 fn leer_limitado(respuesta: ureq::Response, maximo: u64) -> Result<Vec<u8>, ErrorCanal> {
     let mut cuerpo = Vec::new();
     respuesta
         .into_reader()
-        .take(maximo + 1) // Uno de más, para notar si había más de lo permitido
+        .take(maximo + 1)
         .read_to_end(&mut cuerpo)
         .map_err(|e| ErrorCanal::Red(format!("se cortó la respuesta del receptor: {e}")))?;
     if cuerpo.len() as u64 > maximo {
@@ -107,13 +97,13 @@ fn leer_limitado(respuesta: ureq::Response, maximo: u64) -> Result<Vec<u8>, Erro
     Ok(cuerpo)
 }
 
-// Lee el acuse del cuerpo de la respuesta
+// [Tsubaki-JWR6AQ]
 fn leer_acuse(respuesta: ureq::Response) -> Result<Acuse, ErrorCanal> {
     let cuerpo = leer_limitado(respuesta, MAX_ACUSE)?;
     serde_json::from_slice(&cuerpo).map_err(|_| ErrorCanal::Formato("el receptor no respondió con un acuse".to_string()))
 }
 
-// Los errores del emparejamiento, en palabras de una persona
+// [Tsubaki-68ZDBF]
 fn error_de_emparejamiento(error: ureq::Error) -> ErrorCanal {
     match error {
         ureq::Error::Status(403, _) => ErrorCanal::Red(
@@ -126,8 +116,7 @@ fn error_de_emparejamiento(error: ureq::Error) -> ErrorCanal {
     }
 }
 
-// Un lector que envuelve al archivo y va avisando cuántos bytes se han leído (y por tanto enviado)
-// El 'a es el "tiempo de vida": avisar es un préstamo que debe durar lo que dure este lector
+// [Tsubaki-F7HPE4]
 struct LectorConAvance<'a> {
     archivo: File,
     hechos: u64,
@@ -136,12 +125,11 @@ struct LectorConAvance<'a> {
     avisar: &'a mut dyn FnMut(u64, u64),
 }
 
-// "LectorConAvance cumple Read": ureq lo usa como si fuera el archivo, y cada lectura pasa por aquí
 impl Read for LectorConAvance<'_> {
+    // [Tsubaki-C4WUQW]
     fn read(&mut self, destino: &mut [u8]) -> io::Result<usize> {
         let leidos = self.archivo.read(destino)?;
         self.hechos += leidos as u64;
-        // Se avisa cada MiB y al final, para no inundar a quien escucha con un aviso por cada pedacito
         if self.hechos - self.ultimo_aviso >= PASO_AVANCE || (leidos > 0 && self.hechos == self.total) {
             self.ultimo_aviso = self.hechos;
             (self.avisar)(self.hechos, self.total);
@@ -150,8 +138,7 @@ impl Read for LectorConAvance<'_> {
     }
 }
 
-// Comprueba que el receptor contestó exactamente con el código esperado
-// &ureq::Response: se presta la respuesta solo para mirar su código
+// [Tsubaki-ZAUWZC]
 fn exigir_codigo(respuesta: &ureq::Response, esperado: u16) -> Result<(), ErrorCanal> {
     if respuesta.status() == esperado {
         Ok(())
@@ -163,15 +150,11 @@ fn exigir_codigo(respuesta: &ureq::Response, esperado: u16) -> Result<(), ErrorC
     }
 }
 
-// Convierte un error de ureq en uno nuestro, con un mensaje que la persona entienda
+// [Tsubaki-GUTQRC]
 fn error_de_red(error: ureq::Error) -> ErrorCanal {
     match error {
-        // El receptor sí contestó, pero con un código de error (4xx o 5xx)
         ureq::Error::Status(codigo, _) => ErrorCanal::Red(format!("el receptor respondió con el código {codigo}")),
-        // No se pudo ni hablar con él
         ureq::Error::Transport(transporte) => {
-            // Dentro del error de ureq puede venir el error del sistema; de ahí se saca si fue por tiempo agotado
-            // source() es "el error que causó este"; downcast_ref pregunta si es de cierto tipo
             let causa = std::error::Error::source(&transporte).and_then(|e| e.downcast_ref::<io::Error>());
             let se_acabo_el_tiempo = matches!(causa.map(|e| e.kind()), Some(io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock));
 
@@ -193,25 +176,22 @@ fn error_de_red(error: ureq::Error) -> ErrorCanal {
     }
 }
 
-// El error de un destino inválido. Se recorta el texto para no llenar la bitácora si alguien pega algo enorme
+// [Tsubaki-CCBU93]
 fn destino_invalido(destino: &str) -> ErrorCanal {
     let recortado: String = destino.chars().filter(|c| !c.is_control()).take(40).collect();
     ErrorCanal::Formato(format!("destino inválido: «{recortado}», se esperaba una IP como 192.168.1.5 o 192.168.1.5:7878"))
 }
 
-// Lo que contesta POST /emparejar/inicio
+// [Tsubaki-UJ5MR8]
 #[derive(Deserialize)]
 struct RespuestaInicio {
     sesion: String,
     pem: String,
-    nonce: String, // 32 bytes en base64
+    nonce: String,
 }
 
-/// Un emparejamiento a medias: falta que la persona teclee el código y confirmar.
-// El código es privado a propósito: la pantalla del emisor no puede mostrarlo, solo comparar lo que se teclea
-// con él. Así la persona está obligada a mirar la pantalla del receptor
+// [Tsubaki-SW4G2V]
 pub struct EmparejamientoPendiente {
-    /// La llave del receptor que quedó emparejada. Los envíos deben cifrarse con ESTA, no con otra pedida después
     pub pem_receptor: String,
     sesion: String,
     codigo: String,
@@ -219,76 +199,67 @@ pub struct EmparejamientoPendiente {
 }
 
 impl EmparejamientoPendiente {
-    /// ¿Lo que tecleó la persona es el código que muestra el receptor? Se ignoran los espacios ("318 963")
+    // [Tsubaki-URXC75]
     pub fn codigo_coincide(&self, tecleado: &str) -> bool {
         let limpio: String = tecleado.chars().filter(|c| !c.is_whitespace()).collect();
         limpio == self.codigo
     }
 
-    /// Los bytes que el emisor firma con su llave privada para confirmar (con rsa_llaves::firmar_pss).
+    // [Tsubaki-GS4SGR]
     pub fn texto_a_firmar(&self) -> &[u8] {
         &self.texto
     }
 }
 
-// El emisor del lado de la red
+// [Tsubaki-8S2S7F]
 pub struct Cliente {
-    agente: ureq::Agent, // El que hace las peticiones HTTP; guarda los tiempos límite y el proxy
+    agente: ureq::Agent,
 }
 
-impl Cliente { // Métodos del cliente
-    // Crea el cliente. Option: Some("127.0.0.1:8080") para pasar por Burp, None para ir directo
+impl Cliente {
+    // [Tsubaki-LSDFTF]
     pub fn nuevo(proxy: Option<&str>) -> Result<Self, ErrorCanal> {
         Self::con_tiempos(proxy, TIEMPO_CONEXION, TIEMPO_INACTIVIDAD)
     }
 
-    // Igual que nuevo, pero eligiendo los tiempos. Las pruebas lo usan para no esperar 5 segundos de verdad
+    // [Tsubaki-2WNQF3]
     fn con_tiempos(proxy: Option<&str>, conexion: Duration, inactividad: Duration) -> Result<Self, ErrorCanal> {
-        let mut constructor = ureq::AgentBuilder::new() // El constructor se va armando paso a paso
-            .redirects(0) // Un receptor no debe poder mandarnos a otra dirección: una redirección es un error
+        let mut constructor = ureq::AgentBuilder::new()
+            .redirects(0)
             .timeout_connect(conexion)
             .timeout_read(inactividad)
             .timeout_write(inactividad);
 
-        // if let Some(x) = ...: solo si hay proxy se entra al bloque
         if let Some(direccion) = proxy {
-            // El proxy debe ser exactamente IP:puerto, como el de Burp (127.0.0.1:8080). Se valida antes de
-            // dárselo a ureq, que acepta casi cualquier texto sin quejarse
             let direccion: SocketAddrV4 = direccion
                 .parse()
                 .map_err(|_| ErrorCanal::Formato("el proxy debe ser una IP con puerto, como 127.0.0.1:8080".to_string()))?;
-            // Proxy::new entiende "IP:puerto"; to_string vuelve a convertir la dirección en texto
             let proxy = ureq::Proxy::new(direccion.to_string()).map_err(|e| ErrorCanal::Formato(format!("proxy inválido: {e}")))?;
             constructor = constructor.proxy(proxy);
         }
         Ok(Self { agente: constructor.build() })
     }
 
-    /// Devuelve (PEM, huella).
-    // GET /llave-publica. Solo revisa que la respuesta tenga la forma correcta: comprobar que la huella
-    // corresponda a la llave lo hace quien la usa (envio.rs), porque el cliente no hace criptografía
+    // [Tsubaki-VYCUXG]
     pub fn obtener_llave(&self, destino: &str) -> Result<(String, String), ErrorCanal> {
-        let url = url(destino, "/llave-publica")?; // Valida el destino antes de tocar la red
-        let respuesta = self.agente.get(&url).call().map_err(error_de_red)?; // ? sale con el error si falló
-        exigir_codigo(&respuesta, 200)?; // Los 4xx y 5xx ya llegaron como error; esto atrapa lo demás (un 302...)
+        let url = url(destino, "/llave-publica")?;
+        let respuesta = self.agente.get(&url).call().map_err(error_de_red)?;
+        exigir_codigo(&respuesta, 200)?;
 
         let cuerpo = leer_limitado(respuesta, MAX_RESPUESTA_LLAVE)?;
 
         let llave: RespuestaLlave = serde_json::from_slice(&cuerpo)
             .map_err(|_| ErrorCanal::Formato("el receptor no respondió con una llave pública".to_string()))?;
-        // Revisión superficial de la forma; la llave de verdad se comprueba al convertirla desde PEM
         if !llave.pem.starts_with("-----BEGIN PUBLIC KEY-----") || llave.huella.trim().is_empty() {
             return Err(ErrorCanal::Formato("el receptor respondió una llave con formato inválido".to_string()));
         }
         Ok((llave.pem, llave.huella))
     }
 
-    // POST /registro: manda nuestra llave pública. El receptor responde 202 y una persona la aprueba allá;
-    // aquí solo se sabe que la solicitud llegó, no que ya fue aprobada
+    // [Tsubaki-T6BR7J]
     pub fn registrar(&self, destino: &str, pem: &str) -> Result<(), ErrorCanal> {
-        let url = url(destino, "/registro")?; // Valida el destino antes de tocar la red
+        let url = url(destino, "/registro")?;
 
-        // Se revisa antes de mandar para dar un error claro, en lugar de esperar el 400 o el 413 del receptor
         if !pem.starts_with("-----BEGIN PUBLIC KEY-----") {
             return Err(ErrorCanal::Formato("la llave a registrar no es una llave pública en PEM".to_string()));
         }
@@ -296,24 +267,21 @@ impl Cliente { // Métodos del cliente
             return Err(ErrorCanal::Formato("la llave a registrar es demasiado grande".to_string()));
         }
 
-        // json! arma {"pem": "..."} y se encarga de escapar los saltos de línea del PEM
         let cuerpo = serde_json::json!({ "pem": pem }).to_string();
         let respuesta = self
             .agente
             .post(&url)
             .set("Content-Type", "application/json")
-            .send_string(&cuerpo) // Manda el texto como cuerpo (con su Content-Length)
+            .send_string(&cuerpo)
             .map_err(error_de_red)?;
-        exigir_codigo(&respuesta, 202) // El resultado de esta función es el de la revisión: Ok(()) o el error
+        exigir_codigo(&respuesta, 202)
     }
 
-    /// Pasos 1 y 2 del emparejamiento: intercambia las llaves y los números al azar.
-    /// Al volver, el receptor ya está mostrando su código de 6 dígitos.
+    // [Tsubaki-6UN9Z5]
     pub fn iniciar_emparejamiento(&self, destino: &str, mi_pem: &str) -> Result<EmparejamientoPendiente, ErrorCanal> {
         let url_inicio = url(destino, "/emparejar/inicio")?;
         let url_revelar = url(destino, "/emparejar/revelar")?;
 
-        // Nuestro número al azar: primero se manda solo su hash (compromiso) y después el número
         let mut nonce = [0u8; 32];
         OsRng.fill_bytes(&mut nonce);
         let inicio = serde_json::json!({ "pem": mi_pem, "compromiso": hex::encode(emparejamiento::compromiso(&nonce)) });
@@ -321,19 +289,17 @@ impl Cliente { // Métodos del cliente
         exigir_codigo(&respuesta, 200)?;
 
         let cuerpo = leer_limitado(respuesta, MAX_RESPUESTA_LLAVE)?;
-        let invalida = || ErrorCanal::Formato("el receptor contestó mal al emparejamiento".to_string()); // Un closure
+        let invalida = || ErrorCanal::Formato("el receptor contestó mal al emparejamiento".to_string());
         let datos: RespuestaInicio = serde_json::from_slice(&cuerpo).map_err(|_| invalida())?;
         if !datos.pem.starts_with("-----BEGIN PUBLIC KEY-----") {
             return Err(invalida());
         }
-        // ok_or_else convierte un Option en Result: si es None, usa el error de invalida
         let nonce_receptor = STANDARD
             .decode(&datos.nonce)
             .ok()
             .and_then(|v| <[u8; 32]>::try_from(v).ok())
             .ok_or_else(invalida)?;
 
-        // Solo ahora, con el número del receptor en la mano, se revela el nuestro
         let revelar = serde_json::json!({ "sesion": datos.sesion, "nonce": STANDARD.encode(nonce) });
         let respuesta = self.agente.post(&url_revelar).send_string(&revelar.to_string()).map_err(error_de_emparejamiento)?;
         exigir_codigo(&respuesta, 200)?;
@@ -346,7 +312,7 @@ impl Cliente { // Métodos del cliente
         })
     }
 
-    /// Paso 3: tras teclear el código correcto, manda la firma y espera a que la persona del receptor confirme.
+    // [Tsubaki-22M4FE]
     pub fn confirmar_emparejamiento(
         &self,
         destino: &str,
@@ -359,28 +325,23 @@ impl Cliente { // Métodos del cliente
         exigir_codigo(&respuesta, 200)
     }
 
-    // POST /mensaje: manda el paquete leyéndolo del disco y devuelve el acuse
-    // Un acuse con fallo (400) también es Ok: es la respuesta firmada del receptor diciendo qué paso falló.
-    // Los demás rechazos (403, 413, 507...) son Err. Comprobar la firma del acuse le toca a acuse::verificar
+    // [Tsubaki-28WAN7]
     pub fn enviar(&self, destino: &str, cuerpo: &Path) -> Result<Acuse, ErrorCanal> {
-        self.enviar_con_avance(destino, cuerpo, &mut |_, _| {}) // |_, _| {} es un closure que no hace nada
+        self.enviar_con_avance(destino, cuerpo, &mut |_, _| {})
     }
 
-    /// Igual que `enviar`, pero llama a `avisar(hechos, total)` cada MiB y al terminar, para mostrar el avance.
-    // &mut dyn FnMut(u64, u64): "cualquier función o closure que reciba dos números y pueda cambiar cosas"
+    // [Tsubaki-V2CH6X]
     pub fn enviar_con_avance(
         &self,
         destino: &str,
         cuerpo: &Path,
         avisar: &mut dyn FnMut(u64, u64),
     ) -> Result<Acuse, ErrorCanal> {
-        let url = url(destino, "/mensaje")?; // Valida el destino antes de tocar la red o el archivo
-        let archivo = File::open(cuerpo)?; // El ? convierte el error de archivo en ErrorCanal::Io
-        let total = archivo.metadata()?.len(); // Tamaño del paquete, sin leerlo
+        let url = url(destino, "/mensaje")?;
+        let archivo = File::open(cuerpo)?;
+        let total = archivo.metadata()?.len();
         comprobar_tamano(total)?;
 
-        // El Content-Length se pone a mano: así el cuerpo sale tal cual desde el disco, sin cargarlo en memoria
-        // y sin mandarlo "por partes", que el receptor rechazaría
         let lector = LectorConAvance { archivo, hechos: 0, total, ultimo_aviso: 0, avisar };
         let resultado = self
             .agente
@@ -391,10 +352,9 @@ impl Cliente { // Métodos del cliente
 
         match resultado {
             Ok(respuesta) => {
-                exigir_codigo(&respuesta, 200)?; // Lo demás (una redirección, por ejemplo) es error
+                exigir_codigo(&respuesta, 200)?;
                 leer_acuse(respuesta)
             }
-            // Un 400 puede ser un acuse con el paso que falló, o un rechazo del servidor sin acuse (cuerpo vacío)
             Err(ureq::Error::Status(400, respuesta)) => {
                 leer_acuse(respuesta).map_err(|_| ErrorCanal::Red(motivo_del_codigo(400)))
             }
@@ -405,30 +365,28 @@ impl Cliente { // Métodos del cliente
 }
 
 #[cfg(test)]
-mod pruebas { // Solo se compila al correr los tests
+mod pruebas {
     use super::*;
 
     #[test]
-    // Una IP sola usa el puerto 7878; con puerto, usa el que se escribió
     fn un_destino_valido_se_acepta() {
         let sola = validar_destino("192.168.1.5").unwrap();
         assert_eq!(sola, SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 5), 7878));
         let con_puerto = validar_destino("192.168.1.5:9000").unwrap();
         assert_eq!(con_puerto.port(), 9000);
-        assert!(validar_destino("127.0.0.1:7878").is_ok()); // La propia máquina sí: se usa para probar y con Burp
+        assert!(validar_destino("127.0.0.1:7878").is_ok());
     }
 
     #[test]
-    // Todo lo que no sea exactamente una IP o IP:puerto se rechaza, incluido lo que parece un ataque
     fn un_destino_raro_se_rechaza() {
         for malo in [
-            "", " ", " 192.168.1.5", "192.168.1.5 ", "192.168.1.5\n", // Vacío o con espacios
-            "192.168.1.5; rm -rf /", "192.168.1.5 && echo hola", "$(whoami)", "`id`", // Intentos de meter un comando
-            "http://192.168.1.5", "192.168.1.5/llave-publica", "192.168.1.5:7878/x", "user@192.168.1.5", // URL, no IP
-            "equipo.local", "localhost", "::1", // Nombres e IPv6: no se aceptan
-            "192.168.1", "192.168.1.5.6", "300.1.1.1", "-1.2.3.4", "010.0.0.1", // IP mal formada
-            "192.168.1.5:", "192.168.1.5:0", "192.168.1.5:99999", "192.168.1.5:abc", // Puerto malo
-            "0.0.0.0", "255.255.255.255", "224.0.0.1", // No son un equipo
+            "", " ", " 192.168.1.5", "192.168.1.5 ", "192.168.1.5\n",
+            "192.168.1.5; rm -rf /", "192.168.1.5 && echo hola", "$(whoami)", "`id`",
+            "http://192.168.1.5", "192.168.1.5/llave-publica", "192.168.1.5:7878/x", "user@192.168.1.5",
+            "equipo.local", "localhost", "::1",
+            "192.168.1", "192.168.1.5.6", "300.1.1.1", "-1.2.3.4", "010.0.0.1",
+            "192.168.1.5:", "192.168.1.5:0", "192.168.1.5:99999", "192.168.1.5:abc",
+            "0.0.0.0", "255.255.255.255", "224.0.0.1",
         ] {
             assert!(
                 matches!(validar_destino(malo), Err(ErrorCanal::Formato(_))),
@@ -438,7 +396,6 @@ mod pruebas { // Solo se compila al correr los tests
     }
 
     #[test]
-    // El mensaje de error recorta lo que se pegó y quita los caracteres de control
     fn el_error_no_repite_basura() {
         let mensaje = validar_destino(&format!("\u{1b}[31m{}", "a".repeat(500))).unwrap_err().to_string();
         assert!(!mensaje.contains('\u{1b}'));
@@ -446,7 +403,6 @@ mod pruebas { // Solo se compila al correr los tests
     }
 
     #[test]
-    // Se puede crear el cliente sin proxy y con el de Burp; un proxy vacío o ilegible da error
     fn el_cliente_acepta_proxy_opcional() {
         assert!(Cliente::nuevo(None).is_ok());
         assert!(Cliente::nuevo(Some("127.0.0.1:8080")).is_ok());
@@ -457,8 +413,6 @@ mod pruebas { // Solo se compila al correr los tests
         }
     }
 
-    // ---- Contra el servidor real y contra servidores de mentira ----
-
     use crate::acuse::Acuse;
     use crate::red::servidor::{AvisoServidor, Manejador, Servidor};
     use std::io::{BufRead, BufReader, Write};
@@ -468,18 +422,16 @@ mod pruebas { // Solo se compila al correr los tests
 
     const PEM_OK: &str = "-----BEGIN PUBLIC KEY-----\nabc\n-----END PUBLIC KEY-----\n";
 
-    // Manejador de mentira para el servidor real: entrega una llave fija y nunca procesa nada
     struct Falso;
     impl Manejador for Falso {
         fn llave_publica(&self) -> (String, String) {
             (PEM_OK.into(), "AAAA BBBB".into())
         }
         fn procesar(&self, _cuerpo: &Path) -> Acuse {
-            unreachable!("estas pruebas no mandan paquetes") // Si llega aquí, la prueba está mal
+            unreachable!("estas pruebas no mandan paquetes")
         }
     }
 
-    // Enciende el servidor real en un puerto libre y devuelve "127.0.0.1:puerto"
     fn servidor_real() -> (Servidor, String, std::sync::mpsc::Receiver<AvisoServidor>) {
         let (tx, rx) = channel();
         let servidor = Servidor::iniciar("127.0.0.1:0", Arc::new(Falso), tx, Duration::from_secs(2)).unwrap();
@@ -487,8 +439,6 @@ mod pruebas { // Solo se compila al correr los tests
         (servidor, direccion, rx)
     }
 
-    // Un "servidor" que atiende una sola conexión y contesta lo que se le diga. Sirve también de "proxy" falso.
-    // Devuelve su dirección y un hilo que al terminar entrega (primera línea de la petición, cuerpo)
     fn servidor_falso(respuesta: Vec<u8>) -> (String, JoinHandle<(String, String)>) {
         let escucha = TcpListener::bind("127.0.0.1:0").unwrap();
         let direccion = escucha.local_addr().unwrap().to_string();
@@ -499,7 +449,6 @@ mod pruebas { // Solo se compila al correr los tests
             lector.read_line(&mut primera).unwrap();
             let mut largo = 0usize;
             loop {
-                // Se leen las cabeceras hasta la línea vacía, apuntando el Content-Length si viene
                 let mut linea = String::new();
                 lector.read_line(&mut linea).unwrap();
                 if linea == "\r\n" || linea.is_empty() {
@@ -509,8 +458,6 @@ mod pruebas { // Solo se compila al correr los tests
                     largo = valor.trim().parse().unwrap();
                 }
             }
-            // Si llegó un cuerpo, se lee completo: cerrar con bytes sin leer haría que el sistema corte la conexión
-            // y el cliente perdería la respuesta
             let mut cuerpo = vec![0u8; largo];
             lector.read_exact(&mut cuerpo).unwrap();
             conexion.write_all(&respuesta).unwrap();
@@ -519,14 +466,12 @@ mod pruebas { // Solo se compila al correr los tests
         (direccion, hilo)
     }
 
-    // Una respuesta HTTP 200 con un cuerpo JSON
     fn http_200(cuerpo: &str) -> Vec<u8> {
         format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{cuerpo}", cuerpo.len())
             .into_bytes()
     }
 
     #[test]
-    // Contra el servidor real: llegan el PEM y la huella tal cual los dio el manejador
     fn la_llave_se_obtiene_del_servidor_real() {
         let (servidor, direccion, _rx) = servidor_real();
         let cliente = Cliente::nuevo(None).unwrap();
@@ -537,7 +482,6 @@ mod pruebas { // Solo se compila al correr los tests
     }
 
     #[test]
-    // Un destino inválido da error de formato sin intentar conectarse a nada
     fn un_destino_invalido_no_toca_la_red() {
         let cliente = Cliente::nuevo(None).unwrap();
         let r = cliente.obtener_llave("equipo.local; id");
@@ -545,9 +489,8 @@ mod pruebas { // Solo se compila al correr los tests
     }
 
     #[test]
-    // Un equipo sin servidor (puerto cerrado) da un error claro y enseguida
     fn un_equipo_sin_servidor_da_error_claro() {
-        let libre = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap(); // Se cierra al terminar la línea
+        let libre = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let inicio = std::time::Instant::now();
         let r = Cliente::nuevo(None).unwrap().obtener_llave(&libre.to_string());
         match r {
@@ -558,11 +501,9 @@ mod pruebas { // Solo se compila al correr los tests
     }
 
     #[test]
-    // Un equipo que acepta la conexión pero no contesta da error por tiempo, sin quedarse colgado
     fn un_equipo_que_no_contesta_da_error_por_tiempo() {
         let escucha = TcpListener::bind("127.0.0.1:0").unwrap();
         let direccion = escucha.local_addr().unwrap().to_string();
-        // Acepta y se queda callado un rato; la conexión se mantiene abierta mientras vive este hilo
         let _mudo = thread::spawn(move || {
             let _conexion = escucha.accept();
             thread::sleep(Duration::from_secs(3));
@@ -573,11 +514,10 @@ mod pruebas { // Solo se compila al correr los tests
             Err(ErrorCanal::Red(m)) => assert!(m.contains("no contestó a tiempo"), "mensaje: {m}"),
             otra => panic!("se esperaba error por tiempo, llegó {otra:?}"),
         }
-        assert!(inicio.elapsed() < Duration::from_secs(2)); // Esperó ~300 ms, no los 90 s
+        assert!(inicio.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
-    // Un código de error del receptor se informa con el número
     fn un_codigo_de_error_se_informa() {
         let (direccion, hilo) = servidor_falso(b"HTTP/1.1 500 Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec());
         let r = Cliente::nuevo(None).unwrap().obtener_llave(&direccion);
@@ -589,7 +529,6 @@ mod pruebas { // Solo se compila al correr los tests
     }
 
     #[test]
-    // Respuestas que no son una llave bien formada se rechazan: texto, JSON sin campos, PEM falso, huella vacía
     fn una_respuesta_que_no_es_una_llave_se_rechaza() {
         for cuerpo in [
             "hola".to_string(),
@@ -605,29 +544,26 @@ mod pruebas { // Solo se compila al correr los tests
     }
 
     #[test]
-    // Una respuesta de más de 16 KiB se rechaza sin guardarla completa
     fn una_respuesta_enorme_se_rechaza() {
         let enorme = serde_json::json!({ "pem": PEM_OK, "huella": "a".repeat(20_000) }).to_string();
         let (direccion, hilo) = servidor_falso(http_200(&enorme));
         let r = Cliente::nuevo(None).unwrap().obtener_llave(&direccion);
         assert!(matches!(r, Err(ErrorCanal::Formato(_))));
-        let _ = hilo.join(); // El servidor falso puede fallar al escribir si el cliente cierra antes: no importa
+        let _ = hilo.join();
     }
 
     #[test]
-    // Un receptor que manda una respuesta gigante no consigue que se lea completa: el cliente corta en 16 KiB
     fn una_respuesta_gigante_no_se_lee_completa() {
         let escucha = TcpListener::bind("127.0.0.1:0").unwrap();
         let direccion = escucha.local_addr().unwrap().to_string();
         let servidor = thread::spawn(move || {
             let (mut conexion, _) = escucha.accept().unwrap();
             let mut basura = [0u8; 1024];
-            let _ = conexion.read(&mut basura); // Se lee la petición (no importa qué dice)
-            let total: usize = 64 * 1024 * 1024; // 64 MiB, mucho más de lo que caben los búferes del sistema
+            let _ = conexion.read(&mut basura);
+            let total: usize = 64 * 1024 * 1024;
             let cabecera = format!("HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n");
             conexion.write_all(cabecera.as_bytes()).unwrap();
             let bloque = vec![b'a'; 1024 * 1024];
-            // true si el cliente cortó la conexión antes de que se pudiera mandar todo
             (0..64).any(|_| conexion.write_all(&bloque).is_err())
         });
         let r = Cliente::nuevo(None).unwrap().obtener_llave(&direccion);
@@ -636,10 +572,9 @@ mod pruebas { // Solo se compila al correr los tests
     }
 
     #[test]
-    // Una redirección no se sigue: el cliente no va a la otra dirección y da error
     fn una_redireccion_no_se_sigue() {
         let otro = TcpListener::bind("127.0.0.1:0").unwrap();
-        otro.set_nonblocking(true).unwrap(); // accept() no espera: da WouldBlock si nadie llegó
+        otro.set_nonblocking(true).unwrap();
         let destino_otro = otro.local_addr().unwrap();
         let redireccion = format!(
             "HTTP/1.1 302 Found\r\nLocation: http://{destino_otro}/llave-publica\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -648,25 +583,20 @@ mod pruebas { // Solo se compila al correr los tests
         let r = Cliente::nuevo(None).unwrap().obtener_llave(&direccion);
         assert!(matches!(&r, Err(ErrorCanal::Red(m)) if m.contains("302")), "resultado: {r:?}");
         hilo.join().unwrap();
-        assert!(otro.accept().is_err()); // Nadie se conectó al otro servidor
+        assert!(otro.accept().is_err());
     }
 
     #[test]
-    // Con proxy, la petición llega al proxy en forma absoluta (lo que Burp necesita para mostrarla)
     fn con_proxy_la_peticion_pasa_por_el_proxy() {
         let cuerpo = serde_json::json!({ "pem": PEM_OK, "huella": "AAAA BBBB" }).to_string();
         let (proxy, hilo) = servidor_falso(http_200(&cuerpo));
         let cliente = Cliente::nuevo(Some(&proxy)).unwrap();
-        // El destino no existe de verdad: si la petición llega al "proxy", es que el cliente lo usó
         let (pem, _) = cliente.obtener_llave("10.9.8.7:7878").unwrap();
         assert_eq!(pem, PEM_OK);
         assert_eq!(hilo.join().unwrap().0, "GET http://10.9.8.7:7878/llave-publica HTTP/1.1");
     }
 
-    // ---- registrar ----
-
     #[test]
-    // Contra el servidor real: el registro llega a la interfaz con la misma llave
     fn el_registro_llega_al_servidor_real() {
         let (servidor, direccion, rx) = servidor_real();
         Cliente::nuevo(None).unwrap().registrar(&direccion, PEM_OK).unwrap();
@@ -678,7 +608,6 @@ mod pruebas { // Solo se compila al correr los tests
     }
 
     #[test]
-    // Una llave que no es PEM o es enorme se rechaza antes de mandar nada
     fn una_llave_mala_no_se_manda() {
         let (servidor, direccion, rx) = servidor_real();
         let cliente = Cliente::nuevo(None).unwrap();
@@ -686,19 +615,17 @@ mod pruebas { // Solo se compila al correr los tests
         for mala in ["", "hola", "-----BEGIN PRIVATE KEY-----", enorme.as_str()] {
             assert!(matches!(cliente.registrar(&direccion, mala), Err(ErrorCanal::Formato(_))), "llave: {mala:.30}");
         }
-        assert!(rx.try_recv().is_err()); // Al servidor no llegó nada
+        assert!(rx.try_recv().is_err());
         servidor.detener();
     }
 
     #[test]
-    // Un destino inválido da error de formato sin tocar la red
     fn registrar_con_destino_invalido_no_toca_la_red() {
         let r = Cliente::nuevo(None).unwrap().registrar("equipo.local", PEM_OK);
         assert!(matches!(r, Err(ErrorCanal::Formato(_))));
     }
 
     #[test]
-    // Solo el 202 cuenta como éxito: un 200 o un 400 del receptor son error, con su código en el mensaje
     fn registrar_exige_el_202() {
         for (codigo, texto) in [(200, "OK"), (400, "Bad Request"), (503, "Service Unavailable")] {
             let (direccion, hilo) = servidor_falso(
@@ -714,7 +641,6 @@ mod pruebas { // Solo se compila al correr los tests
     }
 
     #[test]
-    // La petición va como POST /registro con un JSON {"pem": ...} (el PEM trae saltos de línea y debe sobrevivir)
     fn el_registro_manda_un_json_con_la_llave() {
         let (direccion, hilo) = servidor_falso(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec());
         Cliente::nuevo(None).unwrap().registrar(&direccion, PEM_OK).unwrap();
@@ -725,18 +651,14 @@ mod pruebas { // Solo se compila al correr los tests
     }
 
     #[test]
-    // Con proxy, el POST también pasa por él en forma absoluta
     fn registrar_pasa_por_el_proxy() {
         let (proxy, hilo) = servidor_falso(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec());
         Cliente::nuevo(Some(&proxy)).unwrap().registrar("10.9.8.7", PEM_OK).unwrap();
         assert_eq!(hilo.join().unwrap().0, "POST http://10.9.8.7:7878/registro HTTP/1.1");
     }
 
-    // ---- enviar ----
-
     use crate::evento::Evento;
 
-    // Un archivo temporal que se borra solo al terminar la prueba, como el Temporal del servidor
     struct ArchivoDePrueba(std::path::PathBuf);
     impl ArchivoDePrueba {
         fn con(bytes: &[u8]) -> Self {
@@ -751,16 +673,13 @@ mod pruebas { // Solo se compila al correr los tests
         }
     }
 
-    // Un paquete que el servidor acepta como válido de forma: [u32 largo][encabezado][relleno]
-    // El encabezado es "{}", que no es un encabezado de verdad pero al servidor le basta para preguntar
     fn paquete_minimo(relleno: usize) -> Vec<u8> {
         let mut bytes = 2u32.to_be_bytes().to_vec();
         bytes.extend(b"{}");
-        bytes.extend((0..relleno).map(|i| (i % 251) as u8)); // Relleno que no es todo ceros, para notar si algo se corre
+        bytes.extend((0..relleno).map(|i| (i % 251) as u8));
         bytes
     }
 
-    // Manejador de mentira que guarda lo que recibe y devuelve un acuse que dice `ok`
     struct Receptor {
         ok: bool,
         visto: std::sync::Mutex<Vec<Vec<u8>>>,
@@ -787,7 +706,6 @@ mod pruebas { // Solo se compila al correr los tests
         }
     }
 
-    // Servidor real con el manejador que se le pase, y una "interfaz" que contesta `decision` a la primera Solicitud
     fn servidor_que_responde(manejador: Arc<dyn Manejador>, decision: bool) -> (Servidor, String) {
         let (tx, rx) = channel();
         let servidor = Servidor::iniciar("127.0.0.1:0", manejador, tx, Duration::from_secs(5)).unwrap();
@@ -801,7 +719,6 @@ mod pruebas { // Solo se compila al correr los tests
     }
 
     #[test]
-    // De punta a punta contra el servidor real: el receptor recibe el archivo idéntico y el acuse llega completo
     fn un_envio_llega_igual_y_devuelve_el_acuse() {
         let receptor = Receptor::nuevo(true);
         let (servidor, direccion) = servidor_que_responde(receptor.clone(), true);
@@ -812,12 +729,11 @@ mod pruebas { // Solo se compila al correr los tests
         assert!(acuse.ok);
         assert_eq!(acuse.id, "id-de-prueba");
         assert_eq!(acuse.eventos, vec![Evento::ok("A Anti-repetición", "bien")]);
-        assert_eq!(receptor.visto.lock().unwrap().as_slice(), [bytes]); // Los mismos bytes, una sola vez
+        assert_eq!(receptor.visto.lock().unwrap().as_slice(), [bytes]);
         servidor.detener();
     }
 
     #[test]
-    // Un acuse con fallo (400) no es un error del cliente: llega como Ok con ok = false y el paso que falló
     fn un_acuse_con_fallo_llega_como_resultado() {
         let (servidor, direccion) = servidor_que_responde(Receptor::nuevo(false), true);
         let archivo = ArchivoDePrueba::con(&paquete_minimo(1000));
@@ -828,22 +744,20 @@ mod pruebas { // Solo se compila al correr los tests
     }
 
     #[test]
-    // Si la persona rechaza, el emisor recibe un error claro con el 403 y no un corte de conexión
     fn un_envio_rechazado_da_error_claro() {
         let receptor = Receptor::nuevo(true);
         let (servidor, direccion) = servidor_que_responde(receptor.clone(), false);
-        let archivo = ArchivoDePrueba::con(&paquete_minimo(50 * 1024 * 1024)); // 50 MiB: el servidor responde sin leerlos
+        let archivo = ArchivoDePrueba::con(&paquete_minimo(50 * 1024 * 1024));
         let r = Cliente::nuevo(None).unwrap().enviar(&direccion, &archivo.0);
         match r {
             Err(ErrorCanal::Red(m)) => assert!(m.contains("403") && m.contains("rechaz"), "mensaje: {m}"),
             otra => panic!("se esperaba error de red, llegó {otra:?}"),
         }
-        assert!(receptor.visto.lock().unwrap().is_empty()); // El manejador nunca vio nada
+        assert!(receptor.visto.lock().unwrap().is_empty());
         servidor.detener();
     }
 
     #[test]
-    // Cada código de error del receptor tiene su mensaje; un 400 sin acuse también es error
     fn los_codigos_de_error_tienen_mensaje() {
         for (codigo, texto, palabra) in [
             (400, "Bad Request", "400"),
@@ -865,7 +779,6 @@ mod pruebas { // Solo se compila al correr los tests
     }
 
     #[test]
-    // Un código de éxito que no es 200 (204, 302...) no es un acuse: error de red con el código, no de formato
     fn un_exito_que_no_es_200_es_error() {
         for (codigo, texto) in [(204, "No Content"), (302, "Found")] {
             let (direccion, hilo) = servidor_falso(
@@ -881,7 +794,6 @@ mod pruebas { // Solo se compila al correr los tests
     }
 
     #[test]
-    // Un 200 cuyo cuerpo no es un acuse, o es enorme, se rechaza como formato inválido
     fn un_acuse_ilegible_o_enorme_se_rechaza() {
         for cuerpo in ["hola".to_string(), "x".repeat(70 * 1024)] {
             let (direccion, hilo) = servidor_falso(http_200(&cuerpo));
@@ -893,7 +805,6 @@ mod pruebas { // Solo se compila al correr los tests
     }
 
     #[test]
-    // Un receptor que contesta con un acuse gigante no consigue que se lea completo: el cliente corta en 64 KiB
     fn un_acuse_gigante_no_se_lee_completo() {
         let escucha = TcpListener::bind("127.0.0.1:0").unwrap();
         let direccion = escucha.local_addr().unwrap().to_string();
@@ -902,7 +813,6 @@ mod pruebas { // Solo se compila al correr los tests
             let mut lector = BufReader::new(conexion.try_clone().unwrap());
             let mut largo = 0usize;
             loop {
-                // Se lee la petición completa (cabeceras y cuerpo) para no cortar la conexión con bytes sin leer
                 let mut linea = String::new();
                 lector.read_line(&mut linea).unwrap();
                 if linea == "\r\n" || linea.is_empty() {
@@ -917,7 +827,7 @@ mod pruebas { // Solo se compila al correr los tests
             let cabecera = format!("HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n");
             conexion.write_all(cabecera.as_bytes()).unwrap();
             let bloque = vec![b'a'; 1024 * 1024];
-            (0..64).any(|_| conexion.write_all(&bloque).is_err()) // true si el cliente cortó antes del final
+            (0..64).any(|_| conexion.write_all(&bloque).is_err())
         });
         let archivo = ArchivoDePrueba::con(&paquete_minimo(100));
         let r = Cliente::nuevo(None).unwrap().enviar(&direccion, &archivo.0);
@@ -926,20 +836,17 @@ mod pruebas { // Solo se compila al correr los tests
     }
 
     #[test]
-    // El tamaño del paquete se revisa antes de mandar: vacío o más grande que el máximo es error
     fn el_tamano_se_comprueba_antes_de_enviar() {
         assert!(comprobar_tamano(1).is_ok());
         assert!(comprobar_tamano(MAX_PAQUETE).is_ok());
         assert!(matches!(comprobar_tamano(0), Err(ErrorCanal::Formato(_))));
         assert!(matches!(comprobar_tamano(MAX_PAQUETE + 1), Err(ErrorCanal::Formato(_))));
-        // Y un archivo vacío de verdad no llega a la red
         let vacio = ArchivoDePrueba::con(&[]);
         let r = Cliente::nuevo(None).unwrap().enviar("127.0.0.1:1", &vacio.0);
         assert!(matches!(r, Err(ErrorCanal::Formato(_))));
     }
 
     #[test]
-    // Un archivo que no existe o un destino inválido dan error sin tocar la red
     fn enviar_con_archivo_o_destino_malo_no_toca_la_red() {
         let cliente = Cliente::nuevo(None).unwrap();
         let r = cliente.enviar("127.0.0.1:1", Path::new("/no/existe/paquete.bin"));
@@ -950,7 +857,6 @@ mod pruebas { // Solo se compila al correr los tests
     }
 
     #[test]
-    // Con proxy, el POST llega al proxy en forma absoluta con el archivo entero como cuerpo
     fn enviar_pasa_por_el_proxy() {
         let acuse = serde_json::json!({
             "id": "i", "sha512_paquete": "h", "ok": true, "paso_fallido": null, "eventos": [], "firma": "f"
@@ -966,7 +872,6 @@ mod pruebas { // Solo se compila al correr los tests
     }
 
     #[test]
-    // El avance sube siempre, cada ~1 MiB, y el último aviso es el total
     fn el_avance_llega_hasta_el_total() {
         let (servidor, direccion) = servidor_que_responde(Receptor::nuevo(true), true);
         let bytes = paquete_minimo(3 * 1024 * 1024 + 123);
@@ -984,7 +889,6 @@ mod pruebas { // Solo se compila al correr los tests
         servidor.detener();
     }
 
-    // Manejador que solo mide el archivo (leerlo entero arruinaría la medición de memoria)
     struct Medidor(std::sync::atomic::AtomicU64);
     impl Manejador for Medidor {
         fn llave_publica(&self) -> (String, String) {
@@ -997,13 +901,12 @@ mod pruebas { // Solo se compila al correr los tests
     }
 
     #[test]
-    #[ignore] // Tarda y usa 4 GB de disco. A mano: cargo test --release --lib envia_2_gb -- --ignored --nocapture
+    #[ignore]
     #[cfg(unix)]
     fn envia_2_gb_sin_que_crezca_la_memoria() {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         const DOS_GIB: usize = 2 * 1024 * 1024 * 1024;
 
-        // El archivo de 2 GiB se escribe por bloques, sin tenerlo en memoria
         let ruta = std::env::temp_dir().join(format!("tsubakidrop-cliente-{}.bin", uuid::Uuid::new_v4()));
         let archivo = ArchivoDePrueba(ruta.clone());
         {
@@ -1048,11 +951,8 @@ mod pruebas { // Solo se compila al correr los tests
         servidor.detener();
     }
 
-    // ---- Emparejamiento de punta a punta ----
-
     use crate::cripto::rsa_llaves::{self, Identidad};
 
-    // Las llaves del emisor, generadas una sola vez para todas las pruebas
     fn emisor() -> &'static Identidad {
         static EMISOR: std::sync::OnceLock<Identidad> = std::sync::OnceLock::new();
         EMISOR.get_or_init(|| {
@@ -1071,7 +971,6 @@ mod pruebas { // Solo se compila al correr los tests
         rsa_llaves::firmar_pss(&emisor().privada, texto).unwrap()
     }
 
-    // El código que el receptor muestra en pantalla (viene en el aviso Emparejando)
     fn codigo_en_pantalla(rx: &std::sync::mpsc::Receiver<AvisoServidor>) -> String {
         match rx.recv_timeout(Duration::from_secs(3)).unwrap() {
             AvisoServidor::Emparejando { codigo, .. } => codigo,
@@ -1079,7 +978,6 @@ mod pruebas { // Solo se compila al correr los tests
         }
     }
 
-    // La persona del receptor: contesta `decision` cuando le piden confirmar
     fn persona(rx: std::sync::mpsc::Receiver<AvisoServidor>, decision: bool) -> JoinHandle<String> {
         thread::spawn(move || match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
             AvisoServidor::ConfirmarEmparejamiento { pem_emisor, responder, .. } => {
@@ -1091,7 +989,6 @@ mod pruebas { // Solo se compila al correr los tests
     }
 
     #[test]
-    // Camino completo contra el servidor real: los dos lados obtienen el mismo código y el emisor queda aprobado
     fn emparejamiento_completo() {
         let (servidor, direccion, rx) = servidor_real();
         let cliente = Cliente::nuevo(None).unwrap();
@@ -1108,14 +1005,12 @@ mod pruebas { // Solo se compila al correr los tests
 
         let persona = persona(rx, true);
         cliente.confirmar_emparejamiento(&direccion, &pendiente, &firmar(pendiente.texto_a_firmar())).unwrap();
-        assert_eq!(persona.join().unwrap(), pem_emisor()); // El receptor aprobó justo nuestra llave
+        assert_eq!(persona.join().unwrap(), pem_emisor());
         servidor.detener();
     }
 
     const PEM_ATACANTE: &str = "-----BEGIN PUBLIC KEY-----\natacante\n-----END PUBLIC KEY-----\n";
 
-    // Un atacante en medio: reenvía al receptor real las dos peticiones (inicio y revelar) y, al pasar,
-    // cambia una llave por la suya. `cambiar_la_del_emisor` elige cuál. Devuelve su dirección
     fn atacante_en_medio(receptor: String, cambiar_la_del_emisor: bool) -> String {
         let atacante = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let direccion = atacante.server_addr().to_ip().unwrap().to_string();
@@ -1140,8 +1035,6 @@ mod pruebas { // Solo se compila al correr los tests
     }
 
     #[test]
-    // Si alguien cambia cualquiera de las dos llaves en el camino, lo que muestra el receptor no coincide
-    // con lo que calculó el emisor, y la persona no puede completar el emparejamiento
     fn un_atacante_en_medio_se_nota_en_el_codigo() {
         for cambiar_la_del_emisor in [true, false] {
             let (servidor, direccion, rx) = servidor_real();
@@ -1154,7 +1047,6 @@ mod pruebas { // Solo se compila al correr los tests
     }
 
     #[test]
-    // Si la persona del receptor dice que no, o la firma no es buena, el emisor recibe un error claro
     fn emparejamiento_rechazado() {
         for (firma_buena, decision) in [(true, false), (false, true)] {
             let (servidor, direccion, rx) = servidor_real();
@@ -1174,7 +1066,6 @@ mod pruebas { // Solo se compila al correr los tests
     }
 
     #[test]
-    // Si otro empieza a emparejarse en medio, el primero se entera de que su sesión ya no vale
     fn un_emparejamiento_reemplazado_avisa() {
         let (servidor, direccion, _rx) = servidor_real();
         let cliente = Cliente::nuevo(None).unwrap();
@@ -1188,7 +1079,6 @@ mod pruebas { // Solo se compila al correr los tests
     }
 
     #[test]
-    // Respuestas mal formadas del receptor se rechazan, y un destino inválido no toca la red
     fn emparejamiento_con_respuestas_malas() {
         let nonce = STANDARD.encode([1u8; 32]);
         for cuerpo in [

@@ -5,6 +5,7 @@ use super::cercanos::{self, Cercanos};
 use super::emparejar::{self, Emparejamiento, Fase}; // El paso del código de 6 dígitos
 use super::envio::{self, Envio};
 use super::identidad::EstadoIdentidad;
+use super::mac::MacDestino; // La MAC del equipo elegido
 use super::{piezas, tema};
 use eframe::egui::{self, CornerRadius, Frame, Margin, RichText, Sense, Stroke};
 use std::net::Ipv4Addr;
@@ -56,11 +57,12 @@ pub struct PantallaEnviar {
     pub borrador: Borrador,           // Lo que se va a enviar (sobrevive si se cambia de destino)
     envio: Option<Envio>,             // El envío en curso o el último que terminó
     emparejamiento: Option<Emparejamiento>, // Con el equipo elegido; guarda su llave ya comprobada
+    mac: Option<MacDestino>,                // La MAC del equipo elegido
 }
 
 impl Default for PantallaEnviar {
     fn default() -> Self {
-        Self { paso: Paso::Elegir, ip_texto: String::new(), error_ip: None, borrador: Borrador::default(), envio: None, emparejamiento: None }
+        Self { paso: Paso::Elegir, ip_texto: String::new(), error_ip: None, borrador: Borrador::default(), envio: None, emparejamiento: None, mac: None }
     }
 }
 
@@ -195,6 +197,22 @@ impl PantallaEnviar {
     pub fn volver(&mut self) {
         self.paso = Paso::Elegir;
         self.emparejamiento = None;
+        self.mac = None;
+    }
+
+    /// Con un destino elegido, busca su MAC (una sola vez por equipo) y recoge la respuesta.
+    fn revisar_mac(&mut self, ventana: &egui::Context) {
+        let ip = match &self.paso {
+            Paso::Elegir => return,
+            // `|` = cualquiera de las tres variantes; las tres llevan el destino
+            Paso::Emparejar(d) | Paso::Componer(d) | Paso::Enviando(d) => d.ip,
+        };
+        if self.mac.as_ref().is_none_or(|m| m.ip != ip) {
+            self.mac = Some(MacDestino::buscar(ip, ventana.clone()));
+        }
+        if let Some(m) = &mut self.mac {
+            m.revisar();
+        }
     }
 
     /// ¿Hay un envío trabajando ahora? Cerrar la app en este momento lo cortaría.
@@ -214,6 +232,9 @@ pub fn mostrar(ui: &mut egui::Ui, pantalla: &mut PantallaEnviar, cercanos: &Cerc
         e.revisar(); // Y lo que haya contestado el emparejamiento
     }
     pantalla.avanzar_si_emparejado();
+    pantalla.revisar_mac(ui.ctx());
+    // Copia del texto, para no tener prestada la pantalla mientras se dibuja
+    let mac = pantalla.mac.as_ref().map_or("Buscando…", |m| m.texto()).to_string();
     // Si en este cuadro se eligió destino o se pidió volver, lo guardamos aquí y lo aplicamos
     // al final: no se puede cambiar `pantalla.paso` mientras lo estamos leyendo en el `match`
     let mut nuevo_paso: Option<Paso> = None;
@@ -232,7 +253,7 @@ pub fn mostrar(ui: &mut egui::Ui, pantalla: &mut PantallaEnviar, cercanos: &Cerc
                     pantalla.emparejamiento = Some(Emparejamiento::iniciar(destino.clone(), llaves, None, ui.ctx().clone()));
                 }
             }
-            match emparejar::mostrar(ui, destino, pantalla.emparejamiento.as_mut()) {
+            match emparejar::mostrar(ui, destino, &mac, pantalla.emparejamiento.as_mut()) {
                 emparejar::Accion::Nada => {}
                 emparejar::Accion::Confirmar => {
                     if let Some(e) = &mut pantalla.emparejamiento {
@@ -252,7 +273,7 @@ pub fn mostrar(ui: &mut egui::Ui, pantalla: &mut PantallaEnviar, cercanos: &Cerc
             // leerlo. Son campos distintos de `pantalla`, así que Rust deja prestar los dos a la vez
             // pem_receptor() solo da algo si el emparejamiento terminó bien
             let emparejado = pantalla.emparejamiento.as_ref().and_then(|e| e.pem_receptor()).is_some();
-            match componer(ui, &mut pantalla.borrador, destino, identidad, emparejado) {
+            match componer(ui, &mut pantalla.borrador, destino, &mac, identidad, emparejado) {
                 Accion::Nada => {}
                 Accion::Volver => nuevo_paso = Some(Paso::Elegir),
                 Accion::Enviar(contenido, ident) => {
@@ -318,7 +339,7 @@ fn empezar_envio(
 }
 
 /// Paso 2: qué se envía (izquierda) y a quién (tarjeta Destino, derecha).
-fn componer(ui: &mut egui::Ui, borrador: &mut Borrador, destino: &Destino, identidad: &EstadoIdentidad, emparejado: bool) -> Accion {
+fn componer(ui: &mut egui::Ui, borrador: &mut Borrador, destino: &Destino, mac: &str, identidad: &EstadoIdentidad, emparejado: bool) -> Accion {
     let mut accion = Accion::Nada;
     if piezas::boton_contorno(ui, "‹  Elegir otro equipo").clicked() {
         accion = Accion::Volver;
@@ -365,7 +386,7 @@ fn componer(ui: &mut egui::Ui, borrador: &mut Borrador, destino: &Destino, ident
         ui.add_space(24.0);
         ui.vertical(|ui| {
             ui.set_width(derecha);
-            tarjeta_destino(ui, destino, emparejado);
+            tarjeta_destino(ui, destino, mac, emparejado);
         });
     });
     accion
@@ -628,7 +649,7 @@ fn caja_archivo(ui: &mut egui::Ui, borrador: &mut Borrador) {
 }
 
 /// Tarjeta de la derecha: a quién se envía y qué tan seguro es que sea él.
-fn tarjeta_destino(ui: &mut egui::Ui, destino: &Destino, emparejado: bool) {
+fn tarjeta_destino(ui: &mut egui::Ui, destino: &Destino, mac: &str, emparejado: bool) {
     piezas::tarjeta(ui, |ui| {
         piezas::rotulo(ui, "Destino");
         ui.add_space(4.0);
@@ -637,6 +658,10 @@ fn tarjeta_destino(ui: &mut egui::Ui, destino: &Destino, emparejado: bool) {
             ui.label(tema::titulo(&destino.nombre, 24.0));
         });
         ui.label(tema::mono(format!("{}:{}", destino.ip, destino.puerto), 13.0).color(tema::TEXTO_MEDIO));
+        ui.add_space(10.0);
+
+        piezas::rotulo(ui, "Dirección MAC");
+        ui.label(tema::mono(mac, 16.0).color(tema::TEXTO)); // Grande: La persona la compara a ojo
         ui.add_space(10.0);
 
         piezas::rotulo(ui, "Huella que anunció");
@@ -976,6 +1001,24 @@ mod pruebas {
         p.emparejamiento.as_mut().unwrap().fase = Fase::Emparejado;
         p.avanzar_si_emparejado();
         assert!(matches!(p.paso, Paso::Componer(_)));
+    }
+
+    #[test]
+    fn la_mac_se_busca_para_el_destino_y_se_olvida_al_soltarlo() {
+        let ventana = egui::Context::default();
+        let mut p = PantallaEnviar::default();
+        p.revisar_mac(&ventana);
+        assert!(p.mac.is_none()); // Sin destino no se busca nada
+        p.ip_texto = "10.0.0.5".into();
+        p.conectar_por_ip();
+        p.revisar_mac(&ventana);
+        assert_eq!(p.mac.as_ref().map(|m| m.ip), Some(Ipv4Addr::new(10, 0, 0, 5)));
+        // Si el destino cambia, se busca la del nuevo y no se queda la anterior
+        p.paso = Paso::Componer(Destino { nombre: "PC".into(), ip: Ipv4Addr::new(10, 0, 0, 9), puerto: 7878, huella: None });
+        p.revisar_mac(&ventana);
+        assert_eq!(p.mac.as_ref().map(|m| m.ip), Some(Ipv4Addr::new(10, 0, 0, 9)));
+        p.volver();
+        assert!(p.mac.is_none());
     }
 
     #[test]

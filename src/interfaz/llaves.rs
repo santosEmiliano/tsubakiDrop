@@ -68,7 +68,7 @@ fn tarjeta_confianza(ui: &mut egui::Ui, lista: &[Confiable], cercanos: &[Vecino]
         if lista.is_empty() {
             ui.label(
                 RichText::new(
-                    "Todavía no apruebas ningún equipo. Aparecerán aquí cuando aceptes un registro o un                      emparejamiento en Recibir.",
+                    "Todavía no apruebas ningún equipo. Aparecerán aquí cuando aceptes un registro o un emparejamiento en Recibir.",
                 )
                 .color(tema::TEXTO_SUAVE),
             );

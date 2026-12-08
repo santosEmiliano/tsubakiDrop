@@ -60,6 +60,8 @@ pub struct App {
     enviar: enviar::PantallaEnviar, // Lo que recuerda la pantalla Enviar
     recibir: recibir::PantallaRecibir, // Lo que recuerda la pantalla Recibir (y su hilo)
     bitacora: bitacora::PantallaBitacora, // El filtro de la pantalla Bitácora
+    confirmar_cierre: bool, // Se pidió cerrar a mitad de un envío: se pregunta antes
+    cerrar_ya: bool,        // La persona confirmó: el siguiente cierre ya no se detiene
 }
 
 impl App {
@@ -80,9 +82,15 @@ impl App {
             llaves: Default::default(), // Valor inicial de PantallaLlaves (nada copiado)
             // Escucha los anuncios en el puerto UDP del contrato (7879)
             cercanos: cercanos::Cercanos::iniciar(tsubakidrop::red::PUERTO_DESCUBRIMIENTO),
-            enviar: Default::default(),
+            enviar: {
+                // Paquetes que quedaron a medias si la app se cerró en pleno envío
+                envio::limpiar_viejos(&envio::carpeta_paquetes(), envio::EDAD_ABANDONADO);
+                Default::default()
+            },
             recibir: Default::default(), // El hilo arranca cuando estén las llaves
             bitacora: Default::default(), // Empieza mostrando todo
+            confirmar_cierre: false,
+            cerrar_ya: false,
         }
     }
 
@@ -103,6 +111,45 @@ impl App {
                 ui.label(RichText::new(format!("Este equipo: {}", self.equipo)).color(tema::TEXTO_MEDIO));
             });
         });
+    }
+}
+
+impl App {
+    /// Si se pide cerrar la ventana a mitad de un envío, se detiene el cierre y se pregunta.
+    /// Cerrar en ese momento cortaría el envío y dejaría el paquete en la carpeta temporal.
+    fn revisar_cierre(&mut self, ctx: &egui::Context) {
+        let pidio_cerrar = ctx.input(|i| i.viewport().close_requested());
+        if pidio_cerrar && self.enviar.enviando() && !self.cerrar_ya {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose); // Todavía no
+            self.confirmar_cierre = true;
+        }
+        if !self.confirmar_cierre {
+            return;
+        }
+        // Ventanita encima de todo, sin barra de título ni forma de moverla.
+        // La barra de título de egui usa el estilo de encabezado del tema (letra muy grande)
+        // y la recortaba, así que la quitamos y dibujamos nuestro propio título adentro.
+        egui::Window::new("Hay un envío en curso")
+            .title_bar(false) // Sin la barra: el título va dentro, con nuestro tamaño
+            .collapsible(false)
+            .resizable(false)
+            .fixed_size([380.0, 0.0]) // Ancho fijo; el alto lo decide el contenido
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(tema::titulo("Hay un envío en curso", 24.0));
+                ui.add_space(6.0);
+                ui.label("Si cierras ahora, el envío se corta y el receptor no recibe nada.");
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if piezas::boton_contorno(ui, "Seguir enviando").clicked() {
+                        self.confirmar_cierre = false;
+                    }
+                    if piezas::boton_principal(ui, "Cerrar de todos modos", true).clicked() {
+                        self.cerrar_ya = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+            });
     }
 }
 
@@ -164,6 +211,8 @@ impl eframe::App for App {
         if self.seccion == Seccion::Enviar {
             ui.ctx().request_repaint_after(Duration::from_millis(500));
         }
+
+        self.revisar_cierre(ui.ctx());
 
         // Panel fijo arriba con la barra. El `_` de `_frame` le dice a Rust que no lo usamos
         egui::Panel::top("barra")

@@ -190,9 +190,17 @@ impl PantallaEnviar {
         }
     }
 
-    /// Regresa a elegir equipo. Lo escrito o elegido para enviar se conserva.
+    /// Regresa a elegir equipo. Lo escrito o elegido para enviar se conserva, pero el
+    /// emparejamiento se olvida: Era con el equipo que se está soltando.
     pub fn volver(&mut self) {
         self.paso = Paso::Elegir;
+        self.emparejamiento = None;
+    }
+
+    /// ¿Hay un envío trabajando ahora? Cerrar la app en este momento lo cortaría.
+    pub fn enviando(&self) -> bool {
+        // `is_some_and` = hay envío Y todavía no termina
+        self.envio.as_ref().is_some_and(|e| e.fin.is_none())
     }
 }
 
@@ -277,9 +285,10 @@ pub fn mostrar(ui: &mut egui::Ui, pantalla: &mut PantallaEnviar, cercanos: &Cerc
     }
     if let Some(p) = nuevo_paso {
         if p == Paso::Elegir {
-            pantalla.emparejamiento = None; // Al soltar el destino se olvida su emparejamiento
+            pantalla.volver(); // Al soltar el destino se olvida su emparejamiento
+        } else {
+            pantalla.paso = p;
         }
-        pantalla.paso = p;
     }
 }
 
@@ -300,7 +309,7 @@ fn empezar_envio(
 ) -> Envio {
     let ctx = ctx.clone(); // Copia barata del contexto para el hilo
     // El paquete se arma en la carpeta temporal del sistema y se borra al terminar de enviarlo
-    let dir = std::env::temp_dir().join("tsubakidrop");
+    let dir = envio::carpeta_paquetes();
     // `None` = sin proxy (directo al receptor), igual que el emparejamiento
     match envio::red_actual(None) {
         Ok(red) => Envio::iniciar(red, identidad, contenido, destino, emparejada, dir, move || ctx.request_repaint()),
@@ -356,9 +365,7 @@ fn componer(ui: &mut egui::Ui, borrador: &mut Borrador, destino: &Destino, ident
         ui.add_space(24.0);
         ui.vertical(|ui| {
             ui.set_width(derecha);
-            tarjeta_destino(ui, destino);
-            ui.add_space(8.0);
-            piezas::chip(ui, if emparejado { "Emparejado" } else { "Sin emparejar" });
+            tarjeta_destino(ui, destino, emparejado);
         });
     });
     accion
@@ -621,7 +628,7 @@ fn caja_archivo(ui: &mut egui::Ui, borrador: &mut Borrador) {
 }
 
 /// Tarjeta de la derecha: a quién se envía y qué tan seguro es que sea él.
-fn tarjeta_destino(ui: &mut egui::Ui, destino: &Destino) {
+fn tarjeta_destino(ui: &mut egui::Ui, destino: &Destino, emparejado: bool) {
     piezas::tarjeta(ui, |ui| {
         piezas::rotulo(ui, "Destino");
         ui.add_space(4.0);
@@ -643,20 +650,15 @@ fn tarjeta_destino(ui: &mut egui::Ui, destino: &Destino) {
             }
         }
         ui.add_space(10.0);
-        // Todavía no existe el emparejamiento: lo decimos tal cual, sin fingir que ya se verificó
-        piezas::chip(ui, "Sin emparejar");
+        // Un solo chip, con lo que de verdad pasó: emparejado (código comprobado) o no
+        let (chip, explicacion) = if emparejado {
+            ("Emparejado", "Los dos equipos comprobaron el mismo código de 6 dígitos. El envío se cifra con la llave que quedó emparejada.")
+        } else {
+            ("Sin emparejar", "Su llave se pide al enviar y se revisa que su huella corresponda, pero el receptor no podrá comprobar que eres tú.")
+        };
+        piezas::chip(ui, chip);
         ui.add_space(6.0);
-        ui.add(
-            egui::Label::new(
-                RichText::new(
-                    "Antes del primer envío los dos equipos comparan esta huella en pantalla. \
-                     Así se confirma que nadie en la red se hace pasar por el otro.",
-                )
-                .size(13.0)
-                .color(tema::TEXTO_MEDIO),
-            )
-            .wrap(),
-        );
+        ui.add(egui::Label::new(RichText::new(explicacion).size(13.0).color(tema::TEXTO_MEDIO)).wrap());
     });
 }
 
@@ -984,5 +986,18 @@ mod pruebas {
         p.volver();
         assert_eq!(p.paso, Paso::Elegir);
         assert_eq!(p.borrador.texto, "no lo pierdas");
+    }
+
+    #[test]
+    fn solo_cuenta_como_enviando_mientras_el_envio_sigue() {
+        let mut p = PantallaEnviar::default();
+        assert!(!p.enviando()); // Sin envío
+        let d = Destino { nombre: "PC".into(), ip: Ipv4Addr::LOCALHOST, puerto: 7878, huella: None };
+        let mut e = Envio::fallido(d, String::new());
+        e.fin = None; // Como uno que sigue trabajando
+        p.envio = Some(e);
+        assert!(p.enviando());
+        p.envio.as_mut().unwrap().fin = Some(Err("listo".into()));
+        assert!(!p.enviando()); // Ya terminó: se puede cerrar sin perder nada
     }
 }

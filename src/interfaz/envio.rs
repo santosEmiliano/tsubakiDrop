@@ -73,6 +73,28 @@ pub fn red_actual(proxy: Option<&str>) -> Result<Arc<dyn Red>, ErrorCanal> {
     Ok(Arc::new(RedReal { cliente: Cliente::nuevo(proxy)? }))
 }
 
+/// Carpeta donde se arman los paquetes antes de mandarlos (dentro de la temporal del sistema).
+pub fn carpeta_paquetes() -> PathBuf {
+    std::env::temp_dir().join("tsubakidrop")
+}
+
+/// Cuánto debe tener un paquete sin tocarse para considerarlo abandonado (la app se cerró a la mitad).
+/// Es mucho más de lo que tarda cualquier envío: Así no se borra el de otra copia de la app abierta.
+pub const EDAD_ABANDONADO: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+
+/// Borra de `dir` los archivos que llevan más de `edad` sin modificarse. Si algo falla, no pasa nada.
+pub fn limpiar_viejos(dir: &Path, edad: std::time::Duration) {
+    let Ok(entradas) = fs::read_dir(dir) else { return }; // let else: Si la carpeta no existe, no hay nada que hacer
+    // `flatten` se salta las entradas que dieron error
+    for entrada in entradas.flatten() {
+        // elapsed = cuánto tiempo ha pasado desde la última modificación
+        let viejo = entrada.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|e| e >= edad);
+        if viejo && entrada.path().is_file() {
+            let _ = fs::remove_file(entrada.path());
+        }
+    }
+}
+
 /// Lo que el hilo del envío le manda a la ventana.
 enum Mensaje {
     Avance(Avance),             // Un paso terminado o bytes procesados
@@ -632,5 +654,18 @@ mod pruebas {
         servidor.detener();
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(dir_receptor);
+    }
+
+    #[test]
+    fn al_abrir_se_borran_los_paquetes_viejos_que_quedaron_a_medias() {
+        let dir = carpeta();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("paquete-viejo.tsubaki"), b"a medias").unwrap();
+        limpiar_viejos(&dir, Duration::from_secs(3600)); // Es de hace un momento: se respeta
+        assert_eq!(archivos_en(&dir), 1);
+        limpiar_viejos(&dir, Duration::ZERO); // Ya pasó más que la edad pedida: se borra
+        assert_eq!(archivos_en(&dir), 0);
+        limpiar_viejos(&carpeta(), Duration::ZERO); // Una carpeta que no existe no truena
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

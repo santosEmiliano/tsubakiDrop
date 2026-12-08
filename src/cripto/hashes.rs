@@ -1,66 +1,57 @@
-//! SHA-384, SHA-512 y Blake2b-512, en hexadecimal minúsculas.
+// [Tsubaki-4724QR]
 
-use blake2::Blake2b512; // Blake2b con resultado de 512 bits (64 bytes)
-use sha2::{Digest, Sha384, Sha512}; // Digest es el trait que comparten todos los hashes: new, update y finalize
-use std::io::{self, Read}; // Read es el trait de "cualquier cosa de la que se puede leer"
-use subtle::ConstantTimeEq; // Para comparar sin que el tiempo delate en qué posición difieren
+use blake2::Blake2b512;
+use sha2::{Digest, Sha384, Sha512};
+use std::io::{self, Read};
+use subtle::ConstantTimeEq;
 
-const TAM_PEDAZO: usize = 64 * 1024; // 64 KiB: lo que se lee de una vez. Así un archivo de 2 GB nunca está completo en memoria
+// [Tsubaki-FF2LXS]
+const TAM_PEDAZO: usize = 64 * 1024;
 
-// Función genérica que hace el trabajo para cualquier hash.
-// así SHA-384 y SHA-512 usan el mismo código y solo cambia el H.
+// [Tsubaki-F4MDFZ]
 fn hash_por_pedazos<H: Digest>(mut datos: impl Read) -> io::Result<String> {
-    let mut hasher = H::new(); // Hash vacío, listo para ir recibiendo datos
-    let mut pedazo = vec![0u8; TAM_PEDAZO]; // Espacio donde cae cada pedazo leído del hash, al inicio está con ceros
+    let mut hasher = H::new();
+    let mut pedazo = vec![0u8; TAM_PEDAZO];
 
     loop {
-        // read llena `pedazo` con lo que pueda y dice cuántos bytes leyó
         let leidos = match datos.read(&mut pedazo) {
-            Ok(0) => break, // 0 bytes significa que se acabaron los datos
-            Ok(n) => n, // Se leyeron n bytes
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue, // El sistema interrumpió la lectura, se intenta de nuevo
-            Err(e) => return Err(e), // Un error de verdad (disco, red): se devuelve a quien llamó
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
         };
         hasher.update(&pedazo[..leidos]);
     }
 
-    // finalize entrega los bytes del hash y hex::encode los convierte a texto hexadecimal en minúsculas
     Ok(hex::encode(hasher.finalize()))
 }
 
-// Lee por pedazos y devuelve el hash como texto, o un error de lectura.
+// [Tsubaki-N3PWDW]
 pub fn sha384_hex(datos: impl Read) -> io::Result<String> {
-    hash_por_pedazos::<Sha384>(datos) // ::<Sha384> le dice a la función genérica qué hash usar
+    hash_por_pedazos::<Sha384>(datos)
 }
 
-// Igual, para el nonce y los bloques cifrados
+// [Tsubaki-G3U7EZ]
 pub fn sha512_hex(datos: impl Read) -> io::Result<String> {
     hash_por_pedazos::<Sha512>(datos)
 }
 
-// Recibe bytes ya en memoria porque la llave cifrada es pequeña, no puede fallar
+// [Tsubaki-VFNVFN]
 pub fn blake2b_hex(datos: &[u8]) -> String {
-    hex::encode(Blake2b512::digest(datos)) // digest hace new + update + finalize de una sola vez
+    hex::encode(Blake2b512::digest(datos))
 }
 
-/// Compara en tiempo constante.
-// true si los dos hashes son iguales, tardando lo mismo aunque difieran
+// [Tsubaki-T7K9DE]
 pub fn coincide(esperado: &str, calculado: &str) -> bool {
-    // en lugar de usar un ==, usamos ct_eq que siempre revisa todos los bytes aunque difieran.
     esperado.as_bytes().ct_eq(calculado.as_bytes()).into()
 }
 
-#[cfg(test)] // Solo se compila al correr los tests
+#[cfg(test)]
 mod pruebas {
-    use super::*; // Trae todo lo de este archivo
-
-    // Los valores esperados son vectores de prueba oficiales: NIST (FIPS 180-2) para SHA y RFC 7693 para Blake2b.
-    // Si nuestra función da lo mismo que el estándar, está bien implementada
+    use super::*;
 
     #[test]
-    // SHA-384 de "abc"
     fn sha384_de_abc() {
-        // b"abc" son los bytes del texto; &b"abc"[..] los presta como algo que se puede leer (Read)
         assert_eq!(
             sha384_hex(&b"abc"[..]).unwrap(),
             "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
@@ -68,7 +59,6 @@ mod pruebas {
     }
 
     #[test]
-    // SHA-512 de "abc"
     fn sha512_de_abc() {
         assert_eq!(
             sha512_hex(&b"abc"[..]).unwrap(),
@@ -77,7 +67,6 @@ mod pruebas {
     }
 
     #[test]
-    // Blake2b-512 de "abc"
     fn blake2b_de_abc() {
         assert_eq!(
             blake2b_hex(b"abc"),
@@ -86,9 +75,8 @@ mod pruebas {
     }
 
     #[test]
-    // Un millón de letras "a": mide más que un pedazo de lectura, así que prueba que leer por pedazos da el mismo hash
     fn hashes_de_un_millon_de_a() {
-        let datos = vec![b'a'; 1_000_000]; // Vector con un millón de bytes 'a'
+        let datos = vec![b'a'; 1_000_000];
         assert_eq!(
             sha384_hex(&datos[..]).unwrap(),
             "9d0e1809716474cb086e834e310a4a1ced149e9c00f248527972cec5704c2a5b07b8b3dc38ecc4ebae97ddd87f3d8985"
@@ -100,9 +88,8 @@ mod pruebas {
     }
 
     #[test]
-    // Un error al leer (como un archivo que se desconecta) se devuelve como error, no hace panic
     fn un_error_de_lectura_se_devuelve() {
-        struct LectorRoto; // Lector de mentira que siempre falla
+        struct LectorRoto;
         impl Read for LectorRoto {
             fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
                 Err(io::Error::new(io::ErrorKind::Other, "disco desconectado"))
@@ -113,11 +100,10 @@ mod pruebas {
     }
 
     #[test]
-    // coincide da true solo si los dos textos son exactamente iguales
     fn coincide_compara_bien() {
         assert!(coincide("abc123", "abc123"));
-        assert!(!coincide("abc123", "abc124")); // Cambia el último carácter
-        assert!(!coincide("abc123", "abc12")); // Distinto largo
-        assert!(!coincide("abc123", "ABC123")); // Los hashes van en minúsculas: en mayúsculas ya no es el mismo texto
+        assert!(!coincide("abc123", "abc124"));
+        assert!(!coincide("abc123", "abc12"));
+        assert!(!coincide("abc123", "ABC123"));
     }
 }

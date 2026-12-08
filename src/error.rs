@@ -1,21 +1,22 @@
-//! El único tipo de error de la librería.
+// [Tsubaki-U6ATW4]
 
 use std::fmt;
 
-#[derive(Debug)] // Esto permite ver el error en modo debug imprimiendolo
-pub enum ErrorCanal { // Enumeración de los posibles errores
-    Cripto(String), // Error criptográfico
-    Formato(String), // Error en los formatos de los campos
-    Red(String), // Error de red
-    Io(String), // Error de entrada/salida
-    Validacion { paso: String, motivo: String }, // Error en la validación
+// [Tsubaki-398FVC]
+#[derive(Debug)]
+pub enum ErrorCanal {
+    Cripto(String),
+    Formato(String),
+    Red(String),
+    Io(String),
+    Validacion { paso: String, motivo: String },
 }
 
-// impl X for Y significa "Y cumple el trait X", y Display indica que algo puede mostrarse como texto
-impl fmt::Display for ErrorCanal { /// Cómo se muestra el error como texto.
+impl fmt::Display for ErrorCanal {
 
+    // [Tsubaki-Q4A7R9]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self { // Verifica qué tipo de error es según el enum de arriba
+        match self {
             Self::Cripto(m) => write!(f, "error criptográfico: {m}"),
             Self::Formato(m) => write!(f, "formato inválido: {m}"),
             Self::Red(m) => write!(f, "error de red: {m}"),
@@ -25,10 +26,10 @@ impl fmt::Display for ErrorCanal { /// Cómo se muestra el error como texto.
     }
 }
 
-impl std::error::Error for ErrorCanal {} // ErrorCanal cumple el trait Error
+impl std::error::Error for ErrorCanal {}
 
-/// Permite usar `?` sobre operaciones de archivo dentro de funciones que devuelven `ErrorCanal`.
 impl From<std::io::Error> for ErrorCanal {
+    // [Tsubaki-V6LESJ]
     fn from(e: std::io::Error) -> Self {
         Self::Io(e.to_string())
     }

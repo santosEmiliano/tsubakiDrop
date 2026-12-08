@@ -1,4 +1,4 @@
-//! Librería de tsubakiDrop. La interfaz solo llama a lo que hay aquí.
+// [Tsubaki-CW7F7W]
 
 pub mod codificacion;
 pub mod error;

@@ -1,7 +1,5 @@
-//! Pruebas de `interfaz/emparejar.rs`: El emisor contra el receptor de verdad, por la red local.
-
-use super::*; // Trae todo lo de interfaz/emparejar.rs, también lo privado
-use crate::interfaz::receptor::{Aviso, Orden, Receptor}; // El receptor de la pantalla Recibir
+use super::*;
+use crate::interfaz::receptor::{Aviso, Orden, Receptor};
 use std::net::{Ipv4Addr, TcpListener};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -10,7 +8,6 @@ fn carpeta() -> std::path::PathBuf {
     std::env::temp_dir().join(format!("tsubakidrop-emparejar-ui-{}", uuid::Uuid::new_v4()))
 }
 
-// Llaves del receptor y del emisor, generadas una sola vez porque tarda
 fn llaves() -> &'static (Arc<Identidad>, Arc<Identidad>) {
     static LLAVES: OnceLock<(Arc<Identidad>, Arc<Identidad>)> = OnceLock::new();
     LLAVES.get_or_init(|| {
@@ -24,7 +21,6 @@ fn llaves() -> &'static (Arc<Identidad>, Arc<Identidad>) {
     })
 }
 
-// Un receptor encendido en un puerto libre, y el destino para llegar a él
 fn receptor_encendido() -> (Receptor, Destino) {
     let (propias, _) = llaves();
     let copia = Identidad { privada: propias.privada.clone(), publica: propias.publica.clone() };
@@ -38,7 +34,6 @@ fn receptor_encendido() -> (Receptor, Destino) {
     (receptor, Destino { nombre: "prueba".into(), ip: Ipv4Addr::LOCALHOST, puerto, huella: None })
 }
 
-// Espera el primer aviso del que `sacar` obtenga algo
 fn esperar_aviso<T>(receptor: &Receptor, sacar: impl Fn(Aviso) -> Option<T>) -> T {
     let limite = Instant::now() + Duration::from_secs(30);
     while Instant::now() < limite {
@@ -52,7 +47,6 @@ fn esperar_aviso<T>(receptor: &Receptor, sacar: impl Fn(Aviso) -> Option<T>) -> 
     panic!("no llegó el aviso esperado");
 }
 
-// Como la ventana: Llama a revisar hasta que la fase cumpla la condición
 fn esperar_fase(e: &mut Emparejamiento, cumple: impl Fn(&Fase) -> bool) {
     let limite = Instant::now() + Duration::from_secs(30);
     while !cumple(&e.fase) {
@@ -62,7 +56,6 @@ fn esperar_fase(e: &mut Emparejamiento, cumple: impl Fn(&Fase) -> bool) {
     }
 }
 
-// Empieza a emparejar y regresa también el código que muestra el receptor
 fn hasta_teclear(receptor: &Receptor, destino: Destino) -> (Emparejamiento, String) {
     let mut e = Emparejamiento::iniciar(destino, Arc::clone(&llaves().1), None, egui::Context::default());
     esperar_fase(&mut e, |f| matches!(f, Fase::Teclear { .. }));
@@ -74,11 +67,10 @@ fn hasta_teclear(receptor: &Receptor, destino: Destino) -> (Emparejamiento, Stri
 }
 
 #[test]
-// Un código mal tecleado no manda nada; el correcto, confirmado por el receptor, deja la llave lista
 fn el_emisor_se_empareja_con_el_codigo_correcto() {
     let (receptor, destino) = receptor_encendido();
     let (mut e, codigo) = hasta_teclear(&receptor, destino);
-    assert_eq!(e.pem_receptor(), None); // Antes de emparejar no hay llave que usar
+    assert_eq!(e.pem_receptor(), None);
 
     e.tecleado = "000000".to_string();
     if codigo == "000000" {
@@ -96,12 +88,11 @@ fn el_emisor_se_empareja_con_el_codigo_correcto() {
     receptor.ordenar(Orden::Emparejamiento { aprobar: true });
     esperar_fase(&mut e, |f| *f == Fase::Emparejado);
     let esperado = rsa_llaves::publica_a_pem(&llaves().0.publica).unwrap();
-    assert_eq!(e.pem_receptor(), Some(esperado.as_str())); // La llave del receptor, no otra
+    assert_eq!(e.pem_receptor(), Some(esperado.as_str()));
     receptor.ordenar(Orden::Apagar);
 }
 
 #[test]
-// Si la otra persona dice que no, termina en Fallo y no hay llave para enviar
 fn el_emisor_se_entera_del_rechazo() {
     let (receptor, destino) = receptor_encendido();
     let (mut e, codigo) = hasta_teclear(&receptor, destino);
@@ -115,7 +106,6 @@ fn el_emisor_se_entera_del_rechazo() {
 }
 
 #[test]
-// Un equipo sin servidor termina en Fallo con un motivo, y confirmar entonces no hace nada
 fn sin_receptor_termina_en_fallo() {
     let puerto = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let destino = Destino { nombre: "nadie".into(), ip: Ipv4Addr::LOCALHOST, puerto, huella: None };
@@ -127,7 +117,6 @@ fn sin_receptor_termina_en_fallo() {
 }
 
 #[test]
-// El campo del código deja solo dígitos y como máximo seis, aunque se pegue con espacios o letras
 fn el_campo_solo_admite_seis_digitos() {
     let limpiar = |t: &str| {
         let mut texto = t.to_string();

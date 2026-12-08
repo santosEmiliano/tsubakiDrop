@@ -130,7 +130,7 @@ fn solo_digitos(texto: &mut String) {
 }
 
 /// Dibuja el paso Emparejar. `actual` es None mientras se cargan las llaves.
-pub fn mostrar(ui: &mut egui::Ui, destino: &Destino, actual: Option<&mut Emparejamiento>) -> Accion {
+pub fn mostrar(ui: &mut egui::Ui, destino: &Destino, mac: &str, actual: Option<&mut Emparejamiento>) -> Accion {
     let mut accion = Accion::Nada;
     if piezas::boton_contorno(ui, "‹  Elegir otro equipo").clicked() {
         accion = Accion::Volver;
@@ -146,6 +146,7 @@ pub fn mostrar(ui: &mut egui::Ui, destino: &Destino, actual: Option<&mut Emparej
                 ui.vertical(|ui| {
                     ui.label(tema::fuerte(&destino.nombre, 18.0).color(tema::TEXTO));
                     ui.label(tema::mono(destino.ip.to_string(), 13.0).color(tema::TEXTO_SUAVE));
+                    ui.label(tema::mono(format!("MAC {mac}"), 13.0).color(tema::TEXTO_SUAVE));
                 });
             });
             ui.separator();

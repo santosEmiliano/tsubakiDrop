@@ -646,6 +646,21 @@ fn lista_pasos(ui: &mut egui::Ui, filas: &[Fila; 7]) {
     }
 }
 
+// Abre la carpeta con el archivo marcado. `let _` = si no se pudo abrir, no pasa nada grave
+// `#[cfg(windows)]` = esta versión solo se compila en Windows, como un #ifdef de C++
+#[cfg(windows)]
+fn mostrar_en_carpeta(ruta: &std::path::Path) {
+    use std::os::windows::process::CommandExt; // Da acceso a raw_arg
+    // raw_arg pasa el texto tal cual: Explorer necesita las comillas solo alrededor de la ruta. Con arg, si la
+    // ruta tenía espacios se encerraba todo (también /select,) y Explorer abría otra carpeta
+    let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", ruta.display())).spawn();
+}
+
+#[cfg(not(windows))]
+fn mostrar_en_carpeta(ruta: &std::path::Path) {
+    let _ = std::process::Command::new("open").arg("-R").arg(ruta).spawn(); // -R = mostrarlo en Finder
+}
+
 // Lo que va debajo de la lista según cómo terminó. Regresa lo que pidió la persona
 fn final_del_envio(ui: &mut egui::Ui, estado: &Estado) -> Option<Accion> {
     let mut accion = None;
@@ -654,8 +669,7 @@ fn final_del_envio(ui: &mut egui::Ui, estado: &Estado) -> Option<Accion> {
             ui.horizontal(|ui| {
                 if piezas::boton_principal(ui, "Abrir carpeta", ruta.is_some()).clicked() {
                     if let Some(r) = ruta {
-                        // `/select,` abre la carpeta con el archivo marcado, como en Enviar
-                        let _ = std::process::Command::new("explorer").arg(format!("/select,{}", r.display())).spawn();
+                        mostrar_en_carpeta(r);
                     }
                 }
                 if piezas::boton_contorno(ui, "Listo").clicked() {

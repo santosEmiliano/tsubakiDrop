@@ -58,11 +58,12 @@ pub struct PantallaEnviar {
     envio: Option<Envio>,             // El envío en curso o el último que terminó
     emparejamiento: Option<Emparejamiento>, // Con el equipo elegido; guarda su llave ya comprobada
     mac: Option<MacDestino>,                // La MAC del equipo elegido
+    proxy_texto: String,                    // Proxy opcional (Burp), "IP:puerto"
 }
 
 impl Default for PantallaEnviar {
     fn default() -> Self {
-        Self { paso: Paso::Elegir, ip_texto: String::new(), error_ip: None, borrador: Borrador::default(), envio: None, emparejamiento: None, mac: None }
+        Self { paso: Paso::Elegir, ip_texto: String::new(), error_ip: None, borrador: Borrador::default(), envio: None, emparejamiento: None, mac: None, proxy_texto: String::new() }
     }
 }
 
@@ -200,6 +201,13 @@ impl PantallaEnviar {
         self.mac = None;
     }
 
+    /// El proxy escrito, o `None` si la caja está vacía (conexión directa).
+    /// Si está mal escrito lo rechaza `Cliente::nuevo`, y el error sale en pantalla.
+    fn proxy(&self) -> Option<String> {
+        let texto = self.proxy_texto.trim(); // Sin espacios en las orillas
+        (!texto.is_empty()).then(|| texto.to_string()) // `then` = Some(...) solo si se cumple
+    }
+
     /// Con un destino elegido, busca su MAC (una sola vez por equipo) y recoge la respuesta.
     fn revisar_mac(&mut self, ventana: &egui::Context) {
         let ip = match &self.paso {
@@ -250,7 +258,7 @@ pub fn mostrar(ui: &mut egui::Ui, pantalla: &mut PantallaEnviar, cercanos: &Cerc
             if pantalla.emparejamiento.is_none() {
                 if let EstadoIdentidad::Lista { identidad, .. } = identidad {
                     let llaves = std::sync::Arc::clone(identidad);
-                    pantalla.emparejamiento = Some(Emparejamiento::iniciar(destino.clone(), llaves, None, ui.ctx().clone()));
+                    pantalla.emparejamiento = Some(Emparejamiento::iniciar(destino.clone(), llaves, pantalla.proxy(), ui.ctx().clone()));
                 }
             }
             match emparejar::mostrar(ui, destino, &mac, pantalla.emparejamiento.as_mut()) {
@@ -280,7 +288,7 @@ pub fn mostrar(ui: &mut egui::Ui, pantalla: &mut PantallaEnviar, cercanos: &Cerc
                     // La llave que quedó del emparejamiento (si lo hubo) viaja con el envío.
                     // `map(String::from)` copia el &str prestado en un String propio para el hilo
                     let emparejada = pantalla.emparejamiento.as_ref().and_then(|e| e.pem_receptor()).map(String::from);
-                    pantalla.envio = Some(empezar_envio(ui.ctx(), ident, contenido, destino.clone(), emparejada));
+                    pantalla.envio = Some(empezar_envio(ui.ctx(), ident, contenido, destino.clone(), emparejada, pantalla.proxy()));
                     nuevo_paso = Some(Paso::Enviando(destino.clone()));
                 }
             }
@@ -327,12 +335,13 @@ fn empezar_envio(
     contenido: Contenido,
     destino: Destino,
     emparejada: Option<String>,
+    proxy: Option<String>,
 ) -> Envio {
     let ctx = ctx.clone(); // Copia barata del contexto para el hilo
     // El paquete se arma en la carpeta temporal del sistema y se borra al terminar de enviarlo
     let dir = envio::carpeta_paquetes();
-    // `None` = sin proxy (directo al receptor), igual que el emparejamiento
-    match envio::red_actual(None) {
+    // El mismo proxy que usó el emparejamiento; `None` = directo al receptor
+    match envio::red_actual(proxy.as_deref()) {
         Ok(red) => Envio::iniciar(red, identidad, contenido, destino, emparejada, dir, move || ctx.request_repaint()),
         Err(e) => Envio::fallido(destino, e.to_string()),
     }
@@ -743,6 +752,16 @@ fn elegir(ui: &mut egui::Ui, pantalla: &mut PantallaEnviar, cercanos: &Cercanos)
         if let Some(e) = pantalla.error_ip {
             ui.label(RichText::new(e).color(tema::ROSA));
         }
+
+        ui.add_space(14.0);
+        piezas::rotulo(ui, "Proxy (opcional)");
+        ui.add(
+            egui::TextEdit::singleline(&mut pantalla.proxy_texto)
+                .hint_text("127.0.0.1:8080")
+                .desired_width(230.0)
+                .margin(egui::vec2(10.0, 8.0)),
+        );
+        ui.label(RichText::new("Solo para inspeccionar el tráfico con Burp. Vacío: conexión directa.").size(13.0).color(tema::TEXTO_SUAVE));
     });
     // Si se eligió de la lista o del radar, el texto de la IP ya no aplica
     if elegido.is_some() {
@@ -1019,6 +1038,18 @@ mod pruebas {
         assert_eq!(p.mac.as_ref().map(|m| m.ip), Some(Ipv4Addr::new(10, 0, 0, 9)));
         p.volver();
         assert!(p.mac.is_none());
+    }
+
+    #[test]
+    fn el_proxy_vacio_es_conexion_directa() {
+        let mut p = PantallaEnviar::default();
+        assert_eq!(p.proxy(), None);
+        p.proxy_texto = "   ".into();
+        assert_eq!(p.proxy(), None);
+        p.proxy_texto = " 127.0.0.1:8080 ".into();
+        assert_eq!(p.proxy().as_deref(), Some("127.0.0.1:8080"));
+        p.volver(); // Cambiar de equipo no borra el proxy
+        assert!(p.proxy().is_some());
     }
 
     #[test]

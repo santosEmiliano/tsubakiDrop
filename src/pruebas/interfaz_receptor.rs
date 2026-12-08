@@ -299,3 +299,43 @@ fn emparejar_por_la_red_aprueba_la_llave() {
     let _ = fs::remove_dir_all(&datos);
     let _ = fs::remove_dir_all(&recibidos);
 }
+
+#[test]
+// Lo que se aprueba entra a la lista de confianza, sigue ahí al volver a abrir la app y se puede quitar
+fn la_lista_de_confianza_se_guarda_y_se_puede_quitar() {
+    let datos = carpeta();
+    let recibidos = carpeta();
+    let receptor = Receptor::iniciar(identidad_receptor(), datos.clone(), recibidos.clone(), egui::Context::default());
+    let mut avisos = Vec::new();
+    // Al arrancar avisa la lista, vacía la primera vez
+    assert!(esperar(&receptor, &mut avisos, |a| matches!(a, Aviso::Confianza(l) if l.is_empty())), "no avisó la lista");
+
+    // Se aprueba el registro del emisor de la demo: entra a la lista
+    receptor.ordenar(Orden::Simular(Escenario::SinAlteracion));
+    assert!(esperar(&receptor, &mut avisos, |a| matches!(a, Aviso::RegistroPendiente { .. })));
+    receptor.ordenar(Orden::Registro { aprobar: true });
+    assert!(esperar(&receptor, &mut avisos, |a| matches!(a, Aviso::Confianza(l) if l.len() == 1)), "no se agregó");
+    assert!(esperar(&receptor, &mut avisos, |a| matches!(a, Aviso::Solicitud { .. })));
+    receptor.ordenar(Orden::Responder(false));
+    assert!(datos.join(confianza::ARCHIVO).exists(), "no se guardó en disco");
+
+    // "Se vuelve a abrir la app": otro hilo con la misma carpeta de datos ya trae la lista
+    let receptor = Receptor::iniciar(identidad_receptor(), datos.clone(), recibidos.clone(), egui::Context::default());
+    let mut avisos = Vec::new();
+    assert!(esperar(&receptor, &mut avisos, |a| matches!(a, Aviso::Confianza(l) if l.len() == 1)), "no la cargó");
+    let Some(Aviso::Confianza(lista)) = avisos.pop() else { panic!("el último aviso no es la lista") };
+    // Y de verdad cuenta como aprobado: la demo ya no pide registro, pregunta directo
+    receptor.ordenar(Orden::Simular(Escenario::SinAlteracion));
+    assert!(esperar(&receptor, &mut avisos, |a| matches!(a, Aviso::Solicitud { .. })));
+    assert!(!avisos.iter().any(|a| matches!(a, Aviso::RegistroPendiente { .. })), "volvió a pedir registro");
+    receptor.ordenar(Orden::Responder(false));
+
+    // Al quitarlo sale de la lista y deja de estar aprobado
+    receptor.ordenar(Orden::Quitar { huella: lista[0].huella.clone() });
+    assert!(esperar(&receptor, &mut avisos, |a| matches!(a, Aviso::Confianza(l) if l.is_empty())), "no se quitó");
+    receptor.ordenar(Orden::Simular(Escenario::SinAlteracion));
+    assert!(esperar(&receptor, &mut avisos, |a| matches!(a, Aviso::RegistroPendiente { .. })), "seguía aprobado");
+
+    let _ = fs::remove_dir_all(&datos);
+    let _ = fs::remove_dir_all(&recibidos);
+}

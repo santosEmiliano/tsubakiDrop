@@ -1,21 +1,29 @@
 //! Pantalla Llaves: la identidad de este equipo (la huella de su llave pública).
 
+use super::confianza::Confiable; // Un emisor aprobado (la lista la lleva el hilo del receptor)
 use super::identidad::EstadoIdentidad;
 use super::{piezas, tema};
 use eframe::egui::{self, CornerRadius, Frame, Margin, RichText, Stroke};
 use tsubakidrop::cripto::rsa_llaves;
+use tsubakidrop::red::descubrimiento::Vecino; // Equipos que se anuncian: de ahí sale el nombre
 
 /// Lo que la pantalla Llaves recuerda entre un cuadro y el siguiente.
 // `Default` crea el valor inicial con todo vacío (aquí, `copiada_en: None`)
 #[derive(Default)]
 pub struct PantallaLlaves {
     copiada_en: Option<f64>, // Segundo en que se dio clic en "Copiar huella", si se dio
-    // Equipos aprobados. Por ahora siempre vacía: se llenará cuando exista el emparejamiento
-    confianza: Vec<EquipoConfianza>,
 }
 
 /// Dibuja la pantalla según en qué va la carga de las llaves.
-pub fn mostrar(ui: &mut egui::Ui, estado: &EstadoIdentidad, pantalla: &mut PantallaLlaves) {
+/// `confianza` son los emisores aprobados y `cercanos` los equipos que se anuncian ahora.
+/// Regresa la huella del equipo al que le dieron «Quitar», si se lo dieron en este cuadro.
+pub fn mostrar(
+    ui: &mut egui::Ui,
+    estado: &EstadoIdentidad,
+    pantalla: &mut PantallaLlaves,
+    confianza: &[Confiable],
+    cercanos: &[Vecino],
+) -> Option<String> {
     piezas::encabezado(ui, "Llaves", "Tu identidad en la red y los equipos en los que confías.");
     piezas::tarjeta(ui, |ui| match estado {
         // Mientras el hilo trabaja: ruedita girando y un texto
@@ -38,27 +46,35 @@ pub fn mostrar(ui: &mut egui::Ui, estado: &EstadoIdentidad, pantalla: &mut Panta
         }
     });
     ui.add_space(14.0);
-    tarjeta_confianza(ui, &mut pantalla.confianza);
+    tarjeta_confianza(ui, confianza, cercanos)
 }
 
-/// Segunda tarjeta: los equipos en los que se confía, cada uno con su botón Quitar.
-fn tarjeta_confianza(ui: &mut egui::Ui, lista: &mut Vec<EquipoConfianza>) {
+/// Segunda tarjeta: los emisores en los que se confía, cada uno con su botón Quitar.
+/// Solo dice cuál se quiere quitar; quitarlo de verdad le toca al hilo del receptor.
+fn tarjeta_confianza(ui: &mut egui::Ui, lista: &[Confiable], cercanos: &[Vecino]) -> Option<String> {
+    let mut por_quitar: Option<String> = None;
     piezas::tarjeta(ui, |ui| {
         ui.label(tema::titulo("Equipos de confianza", 22.0));
         ui.separator(); // Línea delgada debajo del título
 
+        ui.label(
+            RichText::new("Los equipos que pueden enviarte archivos con el modo defensa encendido.")
+                .size(13.5)
+                .color(tema::TEXTO_MEDIO),
+        );
+        ui.add_space(4.0);
+
         // Lista vacía: en vez de dejar el hueco, se explica cómo se llena
         if lista.is_empty() {
             ui.label(
-                RichText::new("Todavía no apruebas ningún equipo. Aparecerán aquí cuando emparejes uno desde Enviar.")
-                    .color(tema::TEXTO_SUAVE),
+                RichText::new(
+                    "Todavía no apruebas ningún equipo. Aparecerán aquí cuando aceptes un registro o un emparejamiento en Recibir.",
+                )
+                .color(tema::TEXTO_SUAVE),
             );
             return; // Ya no hay nada más que dibujar
         }
 
-        // No podemos borrar de la lista mientras la recorremos (Rust no deja modificar
-        // algo que se está prestando para leer). Guardamos cuál quitar y lo hacemos al final
-        let mut por_quitar: Option<String> = None;
         // `.iter().enumerate()` da cada equipo junto con su posición (0, 1, 2...)
         for (i, equipo) in lista.iter().enumerate() {
             if i > 0 {
@@ -68,8 +84,9 @@ fn tarjeta_confianza(ui: &mut egui::Ui, lista: &mut Vec<EquipoConfianza>) {
                 piezas::flor(ui, 14.0); // Iconito de camelia
                 // Nombre arriba y huella abajo, en una columna
                 ui.vertical(|ui| {
-                    ui.label(tema::fuerte(&equipo.nombre, 15.0));
+                    ui.label(tema::fuerte(nombre_equipo(&equipo.huella, cercanos), 15.0));
                     ui.label(tema::mono(&equipo.huella, 12.0).color(tema::TEXTO_SUAVE));
+                    ui.label(RichText::new(&equipo.origen).size(13.0).color(tema::TEXTO_SUAVE));
                 });
                 // Botón y fecha pegados a la derecha
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -82,11 +99,15 @@ fn tarjeta_confianza(ui: &mut egui::Ui, lista: &mut Vec<EquipoConfianza>) {
                 });
             });
         }
-        // `if let Some(h)` = si hay algo guardado, lo sacamos en `h` y lo quitamos
-        if let Some(h) = por_quitar {
-            quitar(lista, &h);
-        }
     });
+    por_quitar
+}
+
+/// Nombre con el que se ve un emisor aprobado. La lista solo guarda su llave: El nombre se toma
+/// del equipo que se anuncia con esa misma huella (cada app usa una sola llave para enviar y recibir).
+pub fn nombre_equipo<'a>(huella: &str, cercanos: &'a [Vecino]) -> &'a str {
+    // `find` da el primero que cumple; `map_or` saca su nombre, o un texto fijo si no hay
+    cercanos.iter().find(|v| v.anuncio.huella == huella).map_or("Equipo fuera de la red", |v| v.anuncio.nombre.as_str())
 }
 
 /// Contenido de la tarjeta cuando la llave ya está lista.
@@ -159,20 +180,6 @@ pub fn chips() -> [String; 3] {
     ]
 }
 
-/// Un equipo que esta persona aprobó (con su huella) para recibirle envíos.
-#[derive(Clone, Debug, PartialEq)]
-pub struct EquipoConfianza {
-    pub nombre: String,
-    pub huella: String,
-    pub aprobado: String, // Cuándo se aprobó, ya listo para mostrar ("hoy, 18:12")
-}
-
-/// Quita de la lista el equipo con esa huella. Las demás se quedan en su orden.
-pub fn quitar(lista: &mut Vec<EquipoConfianza>, huella: &str) {
-    // `retain` se queda solo con los elementos para los que la función regresa true
-    lista.retain(|e| e.huella != huella);
-}
-
 /// Cuántos segundos dice "Copiada" el botón después del clic.
 pub const SEGUNDOS_COPIADA: f64 = 2.0;
 
@@ -190,6 +197,7 @@ pub fn texto_copiar(copiada_en: Option<f64>, ahora: f64) -> &'static str {
 mod pruebas {
     use super::*;
     use tsubakidrop::cripto::rsa_llaves;
+    use tsubakidrop::red::descubrimiento::{Anuncio, APP};
 
     #[test]
     fn la_huella_se_parte_en_ocho_grupos_de_cuatro() {
@@ -210,23 +218,22 @@ mod pruebas {
         assert_eq!(texto_copiar(Some(100.0), 102.0), "Copiar huella"); // Ya pasaron
     }
 
-    /// Equipo de ejemplo para las pruebas.
-    fn equipo(nombre: &str, huella: &str) -> EquipoConfianza {
-        EquipoConfianza { nombre: nombre.into(), huella: huella.into(), aprobado: "hoy, 18:12".into() }
+    /// Un equipo que se anuncia en la red con ese nombre y huella.
+    fn vecino(nombre: &str, huella: &str) -> Vecino {
+        let anuncio = Anuncio { app: APP.into(), nombre: nombre.into(), puerto: 7878, huella: huella.into() };
+        Vecino { ip: std::net::Ipv4Addr::new(10, 0, 0, 2), anuncio, visto: std::time::Instant::now() }
     }
 
     #[test]
-    fn quitar_borra_solo_el_equipo_de_esa_huella() {
-        let mut lista = vec![equipo("MacBook", "AAAA"), equipo("PC", "BBBB"), equipo("Laptop", "CCCC")];
-        quitar(&mut lista, "BBBB");
-        assert_eq!(lista, vec![equipo("MacBook", "AAAA"), equipo("Laptop", "CCCC")]);
+    fn el_nombre_sale_del_equipo_que_se_anuncia_con_esa_huella() {
+        let cercanos = [vecino("PC sala", "BBBB"), vecino("MacBook Air", "AAAA")];
+        assert_eq!(nombre_equipo("AAAA", &cercanos), "MacBook Air");
     }
 
     #[test]
-    fn quitar_una_huella_que_no_esta_no_cambia_nada() {
-        let mut lista = vec![equipo("MacBook", "AAAA")];
-        quitar(&mut lista, "ZZZZ");
-        assert_eq!(lista, vec![equipo("MacBook", "AAAA")]);
+    fn si_no_se_anuncia_se_dice_que_no_esta_en_la_red() {
+        assert_eq!(nombre_equipo("AAAA", &[vecino("PC sala", "BBBB")]), "Equipo fuera de la red");
+        assert_eq!(nombre_equipo("AAAA", &[]), "Equipo fuera de la red");
     }
 
     #[test]

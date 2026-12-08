@@ -190,9 +190,17 @@ impl PantallaEnviar {
         }
     }
 
-    /// Regresa a elegir equipo. Lo escrito o elegido para enviar se conserva.
+    /// Regresa a elegir equipo. Lo escrito o elegido para enviar se conserva, pero el
+    /// emparejamiento se olvida: Era con el equipo que se está soltando.
     pub fn volver(&mut self) {
         self.paso = Paso::Elegir;
+        self.emparejamiento = None;
+    }
+
+    /// ¿Hay un envío trabajando ahora? Cerrar la app en este momento lo cortaría.
+    pub fn enviando(&self) -> bool {
+        // `is_some_and` = hay envío Y todavía no termina
+        self.envio.as_ref().is_some_and(|e| e.fin.is_none())
     }
 }
 
@@ -248,7 +256,10 @@ pub fn mostrar(ui: &mut egui::Ui, pantalla: &mut PantallaEnviar, cercanos: &Cerc
                 Accion::Nada => {}
                 Accion::Volver => nuevo_paso = Some(Paso::Elegir),
                 Accion::Enviar(contenido, ident) => {
-                    pantalla.envio = Some(empezar_envio(ui.ctx(), ident, contenido, destino.clone()));
+                    // La llave que quedó del emparejamiento (si lo hubo) viaja con el envío.
+                    // `map(String::from)` copia el &str prestado en un String propio para el hilo
+                    let emparejada = pantalla.emparejamiento.as_ref().and_then(|e| e.pem_receptor()).map(String::from);
+                    pantalla.envio = Some(empezar_envio(ui.ctx(), ident, contenido, destino.clone(), emparejada));
                     nuevo_paso = Some(Paso::Enviando(destino.clone()));
                 }
             }
@@ -274,9 +285,10 @@ pub fn mostrar(ui: &mut egui::Ui, pantalla: &mut PantallaEnviar, cercanos: &Cerc
     }
     if let Some(p) = nuevo_paso {
         if p == Paso::Elegir {
-            pantalla.emparejamiento = None; // Al soltar el destino se olvida su emparejamiento
+            pantalla.volver(); // Al soltar el destino se olvida su emparejamiento
+        } else {
+            pantalla.paso = p;
         }
-        pantalla.paso = p;
     }
 }
 
@@ -293,12 +305,14 @@ fn empezar_envio(
     identidad: std::sync::Arc<tsubakidrop::cripto::rsa_llaves::Identidad>,
     contenido: Contenido,
     destino: Destino,
+    emparejada: Option<String>,
 ) -> Envio {
     let ctx = ctx.clone(); // Copia barata del contexto para el hilo
-    // Ruta completa (no relativa) para poder abrir la carpeta en el Explorador al final
-    let dir = std::env::current_dir().unwrap_or_default().join(envio::DIR_ENVIADOS);
-    match envio::red_actual(&identidad) {
-        Ok(red) => Envio::iniciar(red, identidad, contenido, destino, dir, move || ctx.request_repaint()),
+    // El paquete se arma en la carpeta temporal del sistema y se borra al terminar de enviarlo
+    let dir = envio::carpeta_paquetes();
+    // `None` = sin proxy (directo al receptor), igual que el emparejamiento
+    match envio::red_actual(None) {
+        Ok(red) => Envio::iniciar(red, identidad, contenido, destino, emparejada, dir, move || ctx.request_repaint()),
         Err(e) => Envio::fallido(destino, e.to_string()),
     }
 }
@@ -351,9 +365,7 @@ fn componer(ui: &mut egui::Ui, borrador: &mut Borrador, destino: &Destino, ident
         ui.add_space(24.0);
         ui.vertical(|ui| {
             ui.set_width(derecha);
-            tarjeta_destino(ui, destino);
-            ui.add_space(8.0);
-            piezas::chip(ui, if emparejado { "Emparejado" } else { "Sin emparejar" });
+            tarjeta_destino(ui, destino, emparejado);
         });
     });
     accion
@@ -385,33 +397,11 @@ enum AlTerminar {
 fn enviando(ui: &mut egui::Ui, e: &Envio) -> AlTerminar {
     let mut accion = AlTerminar::Nada;
     let (titulo, descripcion) = match &e.fin {
-        None => (format!("Enviando a {}", e.destino.nombre), "Se cifra en este equipo. Puedes seguir usando la ventana."),
-        Some(Ok(_)) => ("Paquete listo".to_string(), "Se cifró y se firmó sin problemas."),
-        Some(Err(_)) => ("No se pudo enviar".to_string(), "Nada salió de este equipo y no quedó ningún paquete a medias."),
+        None => (format!("Enviando a {}", e.destino.nombre), "Se cifra en este equipo y luego se manda. Puedes seguir usando la ventana."),
+        Some(Ok(_)) => ("Entregado".to_string(), "El receptor validó el paquete y firmó el acuse."),
+        Some(Err(_)) => ("No se pudo enviar".to_string(), "No quedó ningún paquete en este equipo."),
     };
     piezas::encabezado(ui, &titulo, descripcion);
-
-    // Mientras la red no exista, se dice claramente qué está pasando de verdad
-    if envio::MODO_PRUEBA {
-        Frame::new()
-            .fill(tema::CHIP)
-            .corner_radius(CornerRadius::same(tema::RADIO_CAJA))
-            .inner_margin(Margin::symmetric(14, 10))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(
-                            "Modo de prueba: la red todavía no está lista. El paquete se cifra para tu propia \
-                             llave y se guarda en la carpeta «enviados»; no sale de este equipo.",
-                        )
-                        .color(tema::DORADO_CLARO),
-                    )
-                    .wrap(),
-                );
-            });
-        ui.add_space(14.0);
-    }
 
     let avance = e.progreso();
     ui.horizontal_top(|ui| {
@@ -443,16 +433,21 @@ fn enviando(ui: &mut egui::Ui, e: &Envio) -> AlTerminar {
 
             match &e.fin {
                 None => {}
-                Some(Ok(ruta)) => {
-                    piezas::rotulo(ui, "Paquete");
-                    ui.add(egui::Label::new(tema::mono(ruta.display().to_string(), 12.5).color(tema::TEXTO_MEDIO)).wrap());
+                Some(Ok(acuse)) => {
+                    // Lo que revisó el receptor, tal como viene en su acuse firmado
+                    piezas::rotulo(ui, "Revisado por el receptor");
+                    piezas::tarjeta(ui, |ui| {
+                        for ev in &acuse.eventos {
+                            let estado = if ev.ok { EstadoPaso::Hecho } else { EstadoPaso::Fallo };
+                            fila_paso(ui, &format!("{}  ·  {}", ev.paso, ev.detalle), estado);
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.label(tema::mono(format!("Paquete {}", acuse.id), 12.5).color(tema::TEXTO_SUAVE));
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if piezas::boton_principal(ui, "Enviar otra cosa", true).clicked() {
                             accion = AlTerminar::OtraCosa;
-                        }
-                        if piezas::boton_contorno(ui, "Abrir carpeta").clicked() {
-                            abrir_en_explorador(ruta);
                         }
                         if piezas::boton_contorno(ui, "Elegir otro equipo").clicked() {
                             accion = AlTerminar::OtroEquipo;
@@ -521,13 +516,6 @@ fn fila_paso(ui: &mut egui::Ui, nombre: &str, estado: EstadoPaso) {
         };
         ui.label(tema::fuerte(nombre, 14.5).color(color));
     });
-}
-
-/// Abre el Explorador de Windows con el paquete seleccionado.
-fn abrir_en_explorador(ruta: &std::path::Path) {
-    // `/select,` le dice al Explorador que abra la carpeta y marque ese archivo.
-    // `let _` = si no se pudo abrir, no pasa nada grave
-    let _ = std::process::Command::new("explorer").arg(format!("/select,{}", ruta.display())).spawn();
 }
 
 /// Las dos pestañas "Texto" y "Archivo" dentro de una pastilla hundida.
@@ -640,7 +628,7 @@ fn caja_archivo(ui: &mut egui::Ui, borrador: &mut Borrador) {
 }
 
 /// Tarjeta de la derecha: a quién se envía y qué tan seguro es que sea él.
-fn tarjeta_destino(ui: &mut egui::Ui, destino: &Destino) {
+fn tarjeta_destino(ui: &mut egui::Ui, destino: &Destino, emparejado: bool) {
     piezas::tarjeta(ui, |ui| {
         piezas::rotulo(ui, "Destino");
         ui.add_space(4.0);
@@ -662,20 +650,15 @@ fn tarjeta_destino(ui: &mut egui::Ui, destino: &Destino) {
             }
         }
         ui.add_space(10.0);
-        // Todavía no existe el emparejamiento: lo decimos tal cual, sin fingir que ya se verificó
-        piezas::chip(ui, "Sin emparejar");
+        // Un solo chip, con lo que de verdad pasó: emparejado (código comprobado) o no
+        let (chip, explicacion) = if emparejado {
+            ("Emparejado", "Los dos equipos comprobaron el mismo código de 6 dígitos. El envío se cifra con la llave que quedó emparejada.")
+        } else {
+            ("Sin emparejar", "Su llave se pide al enviar y se revisa que su huella corresponda, pero el receptor no podrá comprobar que eres tú.")
+        };
+        piezas::chip(ui, chip);
         ui.add_space(6.0);
-        ui.add(
-            egui::Label::new(
-                RichText::new(
-                    "Antes del primer envío los dos equipos comparan esta huella en pantalla. \
-                     Así se confirma que nadie en la red se hace pasar por el otro.",
-                )
-                .size(13.0)
-                .color(tema::TEXTO_MEDIO),
-            )
-            .wrap(),
-        );
+        ui.add(egui::Label::new(RichText::new(explicacion).size(13.0).color(tema::TEXTO_MEDIO)).wrap());
     });
 }
 
@@ -1003,5 +986,18 @@ mod pruebas {
         p.volver();
         assert_eq!(p.paso, Paso::Elegir);
         assert_eq!(p.borrador.texto, "no lo pierdas");
+    }
+
+    #[test]
+    fn solo_cuenta_como_enviando_mientras_el_envio_sigue() {
+        let mut p = PantallaEnviar::default();
+        assert!(!p.enviando()); // Sin envío
+        let d = Destino { nombre: "PC".into(), ip: Ipv4Addr::LOCALHOST, puerto: 7878, huella: None };
+        let mut e = Envio::fallido(d, String::new());
+        e.fin = None; // Como uno que sigue trabajando
+        p.envio = Some(e);
+        assert!(p.enviando());
+        p.envio.as_mut().unwrap().fin = Some(Err("listo".into()));
+        assert!(!p.enviando()); // Ya terminó: se puede cerrar sin perder nada
     }
 }

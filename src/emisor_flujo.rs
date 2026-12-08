@@ -9,7 +9,8 @@ use crate::paquete::{Encabezado, MAX_CONTENIDO, MAX_ENCABEZADO, TAM_BLOQUE, TAM_
 use base64::{engine::general_purpose::STANDARD, Engine}; // Base64 estándar para los campos binarios del JSON
 use chrono::{SecondsFormat, Utc}; // Fecha y hora en UTC
 use rsa::RsaPublicKey; // Llave pública del receptor
-use std::fs::{self, File}; // Archivos
+use rand::{rngs::OsRng, RngCore}; // Bytes al azar del sistema operativo; RngCore da fill_bytes
+use std::fs::{self, File, OpenOptions}; // Archivos; OpenOptions permite create_new
 use std::io::{self, BufReader, BufWriter, Read, Write}; // Leer y escribir con búfer
 use std::path::{Path, PathBuf}; // Path es una ruta prestada, PathBuf es una ruta propia
 use std::time::SystemTime; // Una fecha y hora del sistema, como la de última modificación de un archivo
@@ -33,12 +34,19 @@ pub fn armar_paquete(
     let temporal = ruta_temporal(destino); // Aquí se guardan los bloques cifrados mientras se calculan los hashes
     let mut paso_actual = PASOS_EMISOR[0]; // Se va actualizando, así si algo falla sabemos en qué paso fue
 
-    // Todo el trabajo está en `armar`. Aquí solo se limpia y se avisa, pase lo que pase
-    let resultado = armar(contenido, publica_receptor, emisor, destino, &temporal, &mut paso_actual, avisar);
+    // El destino debe ser un archivo nuevo: Si ya hay algo ahí (o es el mismo archivo que se envía),
+    // se da error antes de empezar y sin tocarlo
+    let resultado = if destino.exists() {
+        Err(ErrorCanal::Io(format!("ya existe un archivo en {}, no se sobrescribe", destino.display())))
+    } else {
+        // Todo el trabajo está en `armar`. Aquí solo se limpia y se avisa, pase lo que pase
+        armar(contenido, publica_receptor, emisor, destino, &temporal, &mut paso_actual, avisar)
+    };
 
-    let _ = fs::remove_file(&temporal); // El temporal se borra siempre. El _ ignora el error si ya no existía
+    // El temporal se borra siempre. Solo se borra si existe, y su nombre es único: Nunca es un archivo ajeno
+    let _ = fs::remove_file(&temporal);
     if let Err(e) = &resultado { // if let entra solo si resultado es un Err
-        let _ = fs::remove_file(destino); // Un paquete a medias no debe quedar listo para enviarse
+        // El paquete a medias ya lo borró escribir_paquete, que es el único que lo crea
         avisar(Avance::Paso(Evento::fallo(paso_actual, e.to_string()))); // La interfaz marca en rojo el paso que falló
     }
     resultado
@@ -72,7 +80,9 @@ fn armar(
     *paso = PASOS_EMISOR[2];
     // Llave nueva al azar para este mensaje, nunca se reutiliza. Zeroizing la sobrescribe con ceros al terminar la
     // función, así no se queda en la memoria RAM donde otro programa o un volcado de memoria podría encontrarla
-    let llave = Zeroizing::new(rand::random::<[u8; 32]>()); // ::<[u8; 32]> le dice a random qué tipo generar
+    // Los bytes al azar se escriben directo dentro del Zeroizing: Así no queda ninguna copia suelta en la pila
+    let mut llave = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut llave[..]); // OsRng: el generador del sistema operativo, apto para criptografía
     let prefijo: [u8; 7] = rand::random(); // Prefijo del nonce, también nuevo
     let id = uuid::Uuid::new_v4().to_string(); // Identificador único del envío
     let fecha = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
@@ -82,7 +92,8 @@ fn armar(
 
     // El texto claro es lp(nombre) seguido del contenido. chain pega dos lectores
     let claro = io::Cursor::new(lp(&[nombre.as_bytes()])).chain(ConAvance::nuevo(abrir(contenido)?, tamano, avisar));
-    let salida = BufWriter::new(File::create(temporal)?); // BufWriter junta escrituras chicas en grandes, es más rápido
+    // create_new falla si ya existe: Así nunca se escribe encima de otro archivo
+    let salida = BufWriter::new(OpenOptions::new().write(true).create_new(true).open(temporal)?); // BufWriter junta escrituras chicas
     camellia_gcm::cifrar(&llave, &prefijo, &aad, claro, salida)?;
 
     // El archivo se leyó dos veces (SHA-384 y cifrado). Si alguien lo cambió en medio, el hash no correspondería a lo cifrado
@@ -218,18 +229,27 @@ fn escribir_paquete(encabezado: &Encabezado, temporal: &Path, destino: &Path) ->
         return Err(ErrorCanal::Formato("el encabezado mide más de 64 KiB".to_string()));
     }
 
-    let mut salida = BufWriter::new(File::create(destino)?);
-    salida.write_all(&(json.len() as u32).to_be_bytes())?; // El largo del JSON en 4 bytes big-endian
-    salida.write_all(&json)?;
-    io::copy(&mut File::open(temporal)?, &mut salida)?; // copy pasa todo el temporal al destino por pedazos
-    salida.flush()?; // Se asegura de que todo llegó al disco antes de decir que terminó
-    Ok(())
+    // create_new falla si el destino ya existe: Nunca se sobrescribe un archivo de la persona
+    let archivo = OpenOptions::new().write(true).create_new(true).open(destino)?;
+    // Desde aquí el destino es nuestro: Si algo falla, se borra para no dejar un paquete a medias
+    let resultado = (|| -> io::Result<()> {
+        let mut salida = BufWriter::new(archivo);
+        salida.write_all(&(json.len() as u32).to_be_bytes())?; // El largo del JSON en 4 bytes big-endian
+        salida.write_all(&json)?;
+        io::copy(&mut File::open(temporal)?, &mut salida)?; // copy pasa todo el temporal al destino por pedazos
+        salida.flush() // Se asegura de que todo llegó al disco antes de decir que terminó
+    })(); // Un closure que se llama en el momento: Junta los ? en un solo resultado
+    if resultado.is_err() {
+        let _ = fs::remove_file(destino);
+    }
+    Ok(resultado?)
 }
 
-// El temporal va junto al destino, con ".bloques.tmp" al final: "paquete.bin" → "paquete.bin.bloques.tmp"
+// El temporal va junto al destino, con un uuid para que nunca choque con otro:
+// "paquete.bin" → "paquete.bin.<uuid>.bloques.tmp"
 fn ruta_temporal(destino: &Path) -> PathBuf {
     let mut nombre = destino.as_os_str().to_owned(); // Copia la ruta como texto del sistema
-    nombre.push(".bloques.tmp");
+    nombre.push(format!(".{}.bloques.tmp", uuid::Uuid::new_v4()));
     PathBuf::from(nombre)
 }
 
@@ -494,5 +514,37 @@ mod pruebas {
         assert_ne!(ea.password_cifrado, eb.password_cifrado);
         assert_eq!(ea.sha384_original, eb.sha384_original); // El original sí es el mismo
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    // Si en el destino ya hay un archivo, se da error y ese archivo queda intacto
+    fn no_sobrescribe_ni_borra_un_archivo_que_ya_existe() {
+        let dir = carpeta_temporal();
+        let destino = dir.join("paquete.bin");
+        std::fs::write(&destino, b"importante").unwrap();
+        let (r, _) = armar(&Contenido::Texto("hola".into()), &destino);
+        assert!(r.is_err());
+        assert_eq!(std::fs::read(&destino).unwrap(), b"importante");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1); // Tampoco quedó un temporal
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    // Elegir como destino el mismo archivo que se envía no lo pierde
+    fn destino_igual_al_origen_no_pierde_el_original() {
+        let dir = carpeta_temporal();
+        let ruta = dir.join("nota.txt");
+        std::fs::write(&ruta, b"mi tarea").unwrap();
+        let (r, _) = armar(&Contenido::Archivo(ruta.clone()), &ruta);
+        assert!(r.is_err());
+        assert_eq!(std::fs::read(&ruta).unwrap(), b"mi tarea");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    // Dos paquetes con el mismo destino no comparten el temporal de los bloques
+    fn cada_temporal_tiene_nombre_propio() {
+        let destino = Path::new("paquete.bin");
+        assert_ne!(ruta_temporal(destino), ruta_temporal(destino));
     }
 }

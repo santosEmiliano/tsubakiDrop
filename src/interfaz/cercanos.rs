@@ -11,6 +11,10 @@ use std::sync::Arc;
 use std::time::Instant;
 use tsubakidrop::red::descubrimiento::{self, Vecino};
 
+/// Lo más que se muestran: Así alguien que manda anuncios falsos desde muchas IP no llena la
+/// memoria ni la pantalla. En una red de salón nunca hay tantos equipos con la app abierta.
+pub const MAX_CERCANOS: usize = 32;
+
 /// La escucha en curso.
 pub struct Cercanos {
     rx: Option<Receiver<Vecino>>, // `None` si no se pudo abrir el puerto
@@ -43,6 +47,7 @@ impl Cercanos {
         // La función de Santos: quita a los que llevan más de 4 s sin anunciarse,
         // quita repetidos y ordena por IP para que la lista no salte
         descubrimiento::vigentes(&mut self.lista, ahora);
+        self.lista.truncate(MAX_CERCANOS); // Si son más, se quedan los primeros (por IP) y el resto se ignora
     }
 
     /// Quita a este mismo equipo: La app se anuncia y escucha a la vez, así que se oye a sí misma.
@@ -186,5 +191,17 @@ mod pruebas {
         assert!((0.4..=0.85).contains(&d1), "distancia {d1}");
         // Otra huella casi siempre cae en otro lugar
         assert_ne!(posicion_en_radar("9F3A 22C1 7B0E 4D55 A1C8 03F2 6E91 BB47"), (a1, d1));
+    }
+
+    #[test]
+    fn la_lista_tiene_un_tope_aunque_lleguen_muchos_anuncios() {
+        // Alguien en la red manda anuncios falsos desde muchas IP para llenar la lista
+        let mut cercanos = Cercanos::iniciar(47_874);
+        for i in 0..200u8 {
+            let anuncio = Anuncio { app: APP.into(), nombre: format!("falso {i}"), puerto: 7878, huella: HUELLA.into() };
+            cercanos.lista.push(Vecino { ip: Ipv4Addr::new(10, 0, 1, i), anuncio, visto: Instant::now() });
+        }
+        cercanos.revisar(Instant::now());
+        assert_eq!(cercanos.lista.len(), MAX_CERCANOS);
     }
 }

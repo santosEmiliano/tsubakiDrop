@@ -50,16 +50,36 @@ impl Identidad {
             .to_pkcs8_pem(LineEnding::LF) //LineEnding::LF usa saltos de línea "\n"
             .map_err(|e| ErrorCanal::Cripto(format!("no se pudo convertir la llave privada a texto: {e}")))?;
 
-        // create_new(true) falla si el archivo ya existe: así es imposible sobrescribir una llave privada por accidente
-        let mut archivo = OpenOptions::new().write(true).create_new(true).open(&ruta_privada)?; //se crea el archivo donde se guarda la llave privada
-        
-        archivo.write_all(pem_privada.as_bytes())?; // write_all escribe todo o da error
+        guardar_privada(&ruta_privada, pem_privada.as_bytes())?;
 
         // y aqui se guarda la pública
         fs::write(dir.join(ARCHIVO_PUBLICA), publica_a_pem(&publica)?)?; // La pública se guarda para poder compartirla
 
         Ok(Self { privada, publica })
     }
+}
+
+// Guarda la llave privada sin riesgo de dejarla a medias ni de sobrescribir otra:
+// 1) se escribe en un temporal nuevo (solo legible por su dueño en Mac/Linux), 2) se fuerza a disco,
+// 3) se le da su nombre final con hard_link, que falla si ya existe un archivo con ese nombre
+fn guardar_privada(ruta: &Path, pem: &[u8]) -> Result<(), ErrorCanal> {
+    let temporal = ruta.with_extension(format!("{}.tmp", uuid::Uuid::new_v4())); // Nombre que nunca se repite
+    let mut opciones = OpenOptions::new();
+    opciones.write(true).create_new(true); // create_new: Falla si ya existe, nunca escribe encima
+    #[cfg(unix)] // Solo en Mac y Linux: rw------- (en Windows la carpeta del usuario ya es privada)
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opciones.mode(0o600);
+    }
+    let escrito = (|| -> std::io::Result<()> {
+        let mut archivo = opciones.open(&temporal)?;
+        archivo.write_all(pem)?; // write_all escribe todo o da error
+        archivo.sync_all() // Que de verdad llegue al disco antes de darlo por guardado
+    })();
+    // hard_link pone el nombre final sin poder pisar otro archivo; el temporal se borra pase lo que pase
+    let resultado = escrito.and_then(|()| fs::hard_link(&temporal, ruta));
+    let _ = fs::remove_file(&temporal);
+    resultado.map_err(|e| ErrorCanal::Io(format!("no se pudo guardar la llave privada: {e}")))
 }
 
 // Crea una llave privada nueva del tamaño pedido
@@ -269,5 +289,28 @@ mod pruebas {
         firma[0] ^= 1;
         assert!(verificar_pss(&publica, b"paquete", &firma).is_err()); // Firma alterada
         assert!(verificar_pss(&publica, b"paquete", b"corta").is_err()); // Firma de largo imposible, sin panic
+    }
+
+    #[test]
+    // Al generar solo quedan las dos llaves: el temporal donde se escribió la privada ya no está
+    fn generar_no_deja_temporales() {
+        let dir = carpeta_temporal();
+        Identidad::cargar_o_generar(&dir).unwrap();
+        let mut archivos: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        archivos.sort();
+        assert_eq!(archivos, [ARCHIVO_PRIVADA, ARCHIVO_PUBLICA]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)] // En Mac y Linux: los permisos de Windows son otros
+    #[test]
+    // La llave privada solo la puede leer y escribir su dueño (0600)
+    fn la_privada_solo_la_lee_su_dueno() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = carpeta_temporal();
+        Identidad::cargar_o_generar(&dir).unwrap();
+        let modo = std::fs::metadata(dir.join(ARCHIVO_PRIVADA)).unwrap().permissions().mode();
+        assert_eq!(modo & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
